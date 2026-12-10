@@ -29,26 +29,13 @@ from dotted_dict import DottedDict
 from .dataloader import dataloader
 #sys.path.append("..")
 from .learning import utilities as util
+from . import learning
 from .learning import ( PreprocessedImageDataSingleChannel,
                         PreprocessedImageDataMultiChannel,
                         PreprocessedImageDataSingleChannel_smlm,
                         PreprocessedImageDataMultiChannel_smlm,
                         Fitter,
-                        PSFVolumeBased,
-                        PSFPupilBased,
-                        PSFZernikeBased,
-                        PSFZernikeBased_FD,
-                        PSFVolumeBased4pi,
-                        PSFPupilBased4pi,
-                        PSFZernikeBased4pi,
-                        PSFMultiChannel,
-                        PSFMultiChannel_smlm,
-                        PSFMultiChannel4pi,
                         PSFZernikeBased_vector_smlm,
-                        PSFPupilBased_vector_smlm,
-                        PSFZernikeBased_FD_smlm,
-                        PSFMultiChannel4pi_smlm,
-                        PSFZernikeBased4pi_smlm,
                         L_BFGS_B,
                         localizationlib,
                         psf2cspline_np,
@@ -65,6 +52,22 @@ from .learning import ( PreprocessedImageDataSingleChannel,
                         mse_pupil_4pi,
                         mse_real_All,
                         mse_real_4pi_All)
+
+# PSF classes not yet ported to PyTorch are None here (see learning/__init__.py)
+PSFVolumeBased = getattr(learning, 'PSFVolumeBased', None)
+PSFPupilBased = getattr(learning, 'PSFPupilBased', None)
+PSFZernikeBased = getattr(learning, 'PSFZernikeBased', None)
+PSFZernikeBased_FD = getattr(learning, 'PSFZernikeBased_FD', None)
+PSFVolumeBased4pi = getattr(learning, 'PSFVolumeBased4pi', None)
+PSFPupilBased4pi = getattr(learning, 'PSFPupilBased4pi', None)
+PSFZernikeBased4pi = getattr(learning, 'PSFZernikeBased4pi', None)
+PSFMultiChannel = getattr(learning, 'PSFMultiChannel', None)
+PSFMultiChannel_smlm = getattr(learning, 'PSFMultiChannel_smlm', None)
+PSFMultiChannel4pi = getattr(learning, 'PSFMultiChannel4pi', None)
+PSFPupilBased_vector_smlm = getattr(learning, 'PSFPupilBased_vector_smlm', None)
+PSFZernikeBased_FD_smlm = getattr(learning, 'PSFZernikeBased_FD_smlm', None)
+PSFMultiChannel4pi_smlm = getattr(learning, 'PSFMultiChannel4pi_smlm', None)
+PSFZernikeBased4pi_smlm = getattr(learning, 'PSFZernikeBased4pi_smlm', None)
 
 
 #%%
@@ -136,6 +139,9 @@ class psflearninglib:
                 psfmulticlass = PSFMultiChannel4pi
             lossfunmulti = mse_real_4pi_All
 
+        if psfclass is None or (channeltype != 'single' and psfmulticlass is None):
+            raise NotImplementedError(f"PSFtype '{PSFtype}' with channeltype '{channeltype}' is not ported to PyTorch yet; "
+                                      "only insitu_zernike with channeltype 'single' is available on this branch.")
         self.psf_class = psfclass
         self.psf_class_multi = psfmulticlass
         self.loss_fun = lossfun
@@ -454,7 +460,7 @@ class psflearninglib:
             res = psfobj.res2dict(self.learning_result)
             
             if channeltype == 'single':
-                self.param.option.insitu.stage_pos = float(res['stagepos'])
+                self.param.option.insitu.stage_pos = float(np.asarray(res['stagepos']).reshape(-1)[0])
                 I_model = res['I_model']
                 Nz = I_model.shape[-3]
                 zind = range(0,Nz,4)
@@ -467,7 +473,7 @@ class psflearninglib:
                     plt.show()
             else:
                 try:
-                    self.param.option.insitu.stage_pos = float(res['channel0']['stagepos'])
+                    self.param.option.insitu.stage_pos = float(np.asarray(res['channel0']['stagepos']).reshape(-1)[0])
                 except:
                     pass
                 if self.param.plotall:

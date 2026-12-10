@@ -15,7 +15,26 @@ import matplotlib.pyplot as plt
 from tqdm import tqdm
 import os
 import sys
-import tensorflow as tf
+import torch
+import glob
+
+
+def _preload_cudart11():
+    """The Linux GPU spline fitters link against libcudart.so.11.0. If it is not on the
+    library path, load the copy from the pip package nvidia-cuda-runtime-cu11."""
+    try:
+        ctypes.CDLL('libcudart.so.11.0', mode=ctypes.RTLD_GLOBAL)
+        return
+    except OSError:
+        pass
+    try:
+        import nvidia.cuda_runtime as m
+        for d in m.__path__:
+            for f in sorted(glob.glob(os.path.join(d, 'lib', 'libcudart.so.11*'))):
+                ctypes.CDLL(f, mode=ctypes.RTLD_GLOBAL)
+                return
+    except ImportError:
+        pass
 from psflearning import io
 #%%
 class localizationlib:
@@ -31,10 +50,16 @@ class localizationlib:
             dllpath_cpu_ast = pkgpath+cfg.Paths.spline.win.cpu.ast
             dllpath_gpu_ast = pkgpath+cfg.Paths.spline.win.cuda.ast
             
-            if tf.config.list_physical_devices('GPU'):
-                lib_gpu_astM = ctypes.CDLL(dllpath_gpu_astM)            
-                lib_gpu_4pi = ctypes.CDLL(dllpath_gpu_4pi)            
-                lib_gpu_ast = ctypes.CDLL(dllpath_gpu_ast)
+            if usecuda and torch.cuda.is_available():
+                try:
+                    if sys.platform.startswith('linux'):
+                        _preload_cudart11()
+                    lib_gpu_astM = ctypes.CDLL(dllpath_gpu_astM)            
+                    lib_gpu_4pi = ctypes.CDLL(dllpath_gpu_4pi)            
+                    lib_gpu_ast = ctypes.CDLL(dllpath_gpu_ast)
+                except OSError as e:
+                    print('MLE GPU fitting is not available, using CPU:', e)
+                    usecuda = False
             else:
                 usecuda = False
         elif sys.platform.startswith('darwin'):
@@ -50,10 +75,16 @@ class localizationlib:
             dllpath_gpu_astM = pkgpath+cfg.Paths.spline.linux.cuda.astM
             dllpath_cpu_4pi = pkgpath+cfg.Paths.spline.linux.cpu.fpi
             dllpath_gpu_4pi = pkgpath+cfg.Paths.spline.linux.cuda.fpi
-            if tf.config.list_physical_devices('GPU'):
-                lib_gpu_astM = ctypes.CDLL(dllpath_gpu_astM)            
-                lib_gpu_4pi = ctypes.CDLL(dllpath_gpu_4pi)            
-                lib_gpu_ast = ctypes.CDLL(dllpath_gpu_ast)
+            if usecuda and torch.cuda.is_available():
+                try:
+                    if sys.platform.startswith('linux'):
+                        _preload_cudart11()
+                    lib_gpu_astM = ctypes.CDLL(dllpath_gpu_astM)            
+                    lib_gpu_4pi = ctypes.CDLL(dllpath_gpu_4pi)            
+                    lib_gpu_ast = ctypes.CDLL(dllpath_gpu_ast)
+                except OSError as e:
+                    print('MLE GPU fitting is not available, using CPU:', e)
+                    usecuda = False
             else:
                 usecuda = False
 

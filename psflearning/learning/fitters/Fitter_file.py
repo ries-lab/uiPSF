@@ -1,17 +1,16 @@
 from ast import Raise
 import numpy as np
-from numpy.core.fromnumeric import var
 import scipy as sp
-import tensorflow as tf
+import torch
 #from tensorflow.keras import optimizers
 import matplotlib.pyplot as plt
 
-from psflearning.learning.psfs.PSFVolumeBased4pi_file import PSFVolumeBased4pi
 from .FitterInterface_file import FitterInterface
 from ..data_representation.PreprocessedImageDataSingleChannel_file import PreprocessedImageDataSingleChannel
 from ..psfs.PSFInterface_file import PSFInterface
 from ..optimizers import OptimizerABC
 from ..loclib import localizationlib
+from .. import utilities as im
 from tqdm import tqdm
 
 
@@ -50,14 +49,14 @@ class Fitter(FitterInterface):
             if hasattr(self.psf.sub_psfs[0],'psfnorm'):
                 for i,psf in enumerate(self.psf.sub_psfs):
                     psfnorm[i] = psf.psfnorm
-                loss = self.loss_func(forward_images, self.rois[:,ind[0]:ind[1]], self.loss_func_single,variables,mu,self.loss_weight,psfnorm)
+                loss = self.loss_func(forward_images, self.rois_t[:,ind[0]:ind[1]], self.loss_func_single,variables,mu,self.loss_weight,psfnorm)
             else:
-                loss = self.loss_func(forward_images, self.rois[:,ind[0]:ind[1]], self.loss_func_single,variables,mu,self.loss_weight)
+                loss = self.loss_func(forward_images, self.rois_t[:,ind[0]:ind[1]], self.loss_func_single,variables,mu,self.loss_weight)
         else:
             if hasattr(self.psf,'psfnorm'):
-                loss = self.loss_func(forward_images, self.rois[ind[0]:ind[1]], variables,mu,self.loss_weight,self.psf.psfnorm)
+                loss = self.loss_func(forward_images, self.rois_t[ind[0]:ind[1]], variables,mu,self.loss_weight,self.psf.psfnorm)
             else:
-                loss = self.loss_func(forward_images, self.rois[ind[0]:ind[1]], variables,mu,self.loss_weight)
+                loss = self.loss_func(forward_images, self.rois_t[ind[0]:ind[1]], variables,mu,self.loss_weight)
         return loss
 
     def learn_psf(self, variables=None,start_time=None):
@@ -81,6 +80,8 @@ class Fitter(FitterInterface):
             self.rois = np.stack(rois)
         except ValueError:
             raise RuntimeError("At this point each channel must have same number of rois and allow np.stack.")
+        # copy of the data on the compute device for the loss
+        self.rois_t = im.totensor(np.asarray(self.rois, dtype=np.float32))
 
         # run optimization itself
         #self.optimizer.weight = self.psf.weight
@@ -92,7 +93,8 @@ class Fitter(FitterInterface):
         # save final state of forward images to access from easily from outside
         ind = [0,variables[0].shape[0]]
         self.psf.ind = ind
-        self.forward_images = self.psf.calc_forward_images(variables).numpy()
+        with torch.no_grad():
+            self.forward_images = im.tonumpy(self.psf.calc_forward_images([im.totensor(v) for v in variables]))
 
         # run postprocessing
         variables = self.psf.postprocess(variables)
@@ -146,6 +148,7 @@ class Fitter(FitterInterface):
                 var[-2] = initres[-1][-2][:,mask] # drift
                 if channeltype == '4pi':
                     var[3] = initres[-1][3][:,mask]# intensity (imag)
+                    from ..psfs.PSFVolumeBased4pi_file import PSFVolumeBased4pi
                     if self.psf.psftype != PSFVolumeBased4pi:
                         var[-4] = initres[-1][-4][:,mask] # pos_d
 

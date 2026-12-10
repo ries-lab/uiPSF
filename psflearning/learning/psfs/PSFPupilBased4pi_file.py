@@ -6,7 +6,7 @@ from numpy.core.fromnumeric import transpose
 import tensorflow as tf
 
 
-from scipy.ndimage.filters import gaussian_filter
+from scipy.ndimage import gaussian_filter
 from .PSFInterface_file import PSFInterface
 from ..data_representation.PreprocessedImageDataInterface_file import PreprocessedImageDataInterface
 from ..loss_functions import mse_pupil_4pi

@@ -6,7 +6,8 @@ All rights reserved     Heintzmann Lab, Friedrich-Schiller-University Jena, Germ
 @author: Rainer Heintzmann, Sheng Liu, Jonas Hellgoth
 """
 
-import tensorflow as tf
+import torch
+import torch.nn.functional as F
 import numpy as np
 import scipy as sp
 from math import factorial 
@@ -14,24 +15,82 @@ from math import factorial
 import numbers
 from scipy import ndimage
 import scipy.fft as fft
-from scipy.ndimage.filters import gaussian_filter
+from scipy.ndimage import gaussian_filter
 defaultTFDataType="float32"
 defaultTFCpxDataType="complex64"
+
 #%%
-# The functions below are Tensorflow now
+# PyTorch backend. All model tensors live on DEVICE in float32 / complex64.
+
+DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+
+
+def totensor(x, dtype=None):
+    """Convert numpy arrays / scalars to a tensor on DEVICE (tensors are moved, not copied).
+    Complex numpy input becomes complex64, real input float32, unless dtype is given."""
+    if isinstance(x, torch.Tensor):
+        x = x.to(DEVICE)
+        return x if dtype is None else x.to(dtype)
+    x = np.asarray(x)
+    if dtype is None:
+        if np.iscomplexobj(x):
+            dtype = torch.complex64
+        elif x.dtype == np.bool_:
+            dtype = torch.bool
+        elif np.issubdtype(x.dtype, np.integer):
+            dtype = torch.int64
+        else:
+            dtype = torch.float32
+    return torch.as_tensor(x, device=DEVICE).to(dtype)
+
+
+def tonumpy(x):
+    """Detach a tensor (or pass through numpy / scalars) and return a numpy array."""
+    if isinstance(x, torch.Tensor):
+        return x.detach().cpu().numpy()
+    return np.asarray(x)
+
+
+def complex_(re, im=None):
+    """Real tensor(s) -> complex64 tensor, like tf.complex(re, 0.0)."""
+    re = totensor(re)
+    if im is None:
+        im = torch.zeros_like(re)
+    return torch.complex(re, totensor(im))
+
 
 def fft3d(tfin):
-    return tf.signal.fftshift(tf.signal.fft3d(tf.signal.fftshift(tfin,axes=[-1,-2,-3])),axes=[-1,-2,-3])
+    d = (-3, -2, -1)
+    return torch.fft.fftshift(torch.fft.fftn(torch.fft.fftshift(tfin, dim=d), dim=d), dim=d)
 
 def ifft3d(tfin):
-    return tf.signal.ifftshift(tf.signal.ifft3d(tf.signal.ifftshift(tfin,axes=[-1,-2,-3])),axes=[-1,-2,-3])
+    d = (-3, -2, -1)
+    return torch.fft.ifftshift(torch.fft.ifftn(torch.fft.ifftshift(tfin, dim=d), dim=d), dim=d)
 
 def fft2d(tfin):
-    return tf.signal.fftshift(tf.signal.fft2d(tf.signal.fftshift(tfin,axes=[-1,-2])),axes=[-1,-2])
+    d = (-2, -1)
+    return torch.fft.fftshift(torch.fft.fft2(torch.fft.fftshift(tfin, dim=d), dim=d), dim=d)
 
 def ifft2d(tfin):
-    return tf.signal.ifftshift(tf.signal.ifft2d(tf.signal.ifftshift(tfin,axes=[-1,-2])),axes=[-1,-2])
+    d = (-2, -1)
+    return torch.fft.ifftshift(torch.fft.ifft2(torch.fft.ifftshift(tfin, dim=d), dim=d), dim=d)
 
+
+
+def binsum(x, bin):
+    """Sum bin x bin pixel blocks of the last two dims, like tf.nn.convolution with a ones
+    kernel, strides=bin and padding='SAME' (output size ceil(L/bin), extra padding after)."""
+    if bin == 1:
+        return x
+    H, W = x.shape[-2], x.shape[-1]
+    ph = max((-(-H//bin)-1)*bin + bin - H, 0)
+    pw = max((-(-W//bin)-1)*bin + bin - W, 0)
+    lead = x.shape[:-2]
+    x = x.reshape((-1, 1, H, W))
+    x = F.pad(x, (pw//2, pw-pw//2, ph//2, ph-ph//2))
+    k = torch.ones((1, 1, bin, bin), dtype=x.dtype, device=x.device)
+    y = F.conv2d(x, k, stride=bin)
+    return y.reshape(lead + y.shape[-2:])
 
 
 def psf2cspline_np(psf):
@@ -134,30 +193,40 @@ def prechirpz1(kpixelsize,pixelsize_x,pixelsize_y,N,M):
     brange = np.linspace(-(N+M)/2+1,(N+M)/2-1,N+M-1,dtype=np.float32)
     [xxB,yyB] = np.meshgrid(brange,brange)
     B = np.exp(-a*(pixelsize_x*xxB*xxB+pixelsize_y*yyB*yyB))
-    Bh = tf.signal.fft2d(B)
+    Bh = np.fft.fft2(B)
 
-    return A,Bh,C
+    return np.complex64(A),np.complex64(Bh),np.complex64(C)
 
 
 def cztfunc1(datain,param):
-    A = param[0]
-    Bh = param[1]
-    C = param[2]
+    A = totensor(param[0])
+    Bh = totensor(param[1])
+    C = totensor(param[2])
+    datain = totensor(datain, torch.complex64)
     N = A.shape[0]
     L = Bh.shape[0]
     M = C.shape[0]
 
-    Apad = tf.concat((A*datain/N,tf.zeros(datain.shape[0:-1]+(L-N),tf.complex64)),axis=-1)
-    Apad = tf.concat((Apad,tf.zeros(Apad.shape[0:-2]+(L-N,Apad.shape[-1]),tf.complex64)),axis=-2)
-    Ah = tf.signal.fft2d(Apad)
-    cztout = tf.signal.ifft2d(Ah*Bh/L)
+    # zero-pad the last two dimensions from N to L
+    Apad = F.pad(A*datain/N, (0, L-N, 0, L-N))
+    Ah = torch.fft.fft2(Apad)
+    cztout = torch.fft.ifft2(Ah*Bh/L)
     dataout = C*cztout[...,-M:,-M:]
 
     return dataout
 
+def _pad_same(x, kernelsize, value=0.0):
+    """Pad the trailing len(kernelsize) dims like TensorFlow's 'same' padding
+    (for even kernels the extra pixel goes after)."""
+    pad = []
+    for k in reversed(kernelsize):
+        pad += [(k-1)//2, k//2]
+    return F.pad(x, pad, value=value)
+
+
 def extractROI(images,roisize, sigma, poolsize, thresh,rawImg):
     imagesize = images.shape
-    with tf.device("/CPU:0"):
+    with torch.no_grad():
         if len(sigma) == 2:
             conv2d, max_pool_2d, conv_uniform = gen_layers(imagesize,sigma,poolsize,roisize)
             coords = find_peaks(images,conv2d,max_pool_2d,conv_uniform,thresh,roisize)
@@ -169,48 +238,41 @@ def extractROI(images,roisize, sigma, poolsize, thresh,rawImg):
 
     return rois,coords
 
+
 def gen_layers_3d(imagesize,sigma,poolsize,roisize):
-    # create a gaussian difference convolutional layer
-    kernelsize = tuple(np.array(sigma)*3+1)
-    conv3d = tf.keras.layers.Conv3D(1, kernelsize, strides=(1, 1, 1), padding="same")
-    conv3d.build(input_shape=(None, imagesize[-3], imagesize[-2], imagesize[-1], 1))
+    # gaussian difference convolution
+    kernelsize = tuple(int(k) for k in np.array(sigma)*3+1)
     kernel = np.zeros(kernelsize)
     cc = np.array(kernelsize)//2
     kernel[cc[0],cc[1],cc[2]] = 1
     kernel = gaussian_filter(kernel, list(np.array(sigma)*0.75))-gaussian_filter(kernel, sigma)
-    kernel = kernel.reshape(kernel.shape+(1,1))
-    bias = np.zeros(1)
-    conv3d.set_weights([kernel,bias])
+    k1 = totensor(kernel).reshape((1,1)+kernelsize)
+    conv3d = lambda x: F.conv3d(_pad_same(x, kernelsize), k1)
 
-    # create a max pooling layer
-    max_pool_3d = tf.keras.layers.MaxPooling3D(pool_size=tuple(poolsize),strides=(1, 1, 1), padding="same")
+    # max pooling, stride 1, 'same'
+    ps = tuple(int(p) for p in poolsize)
+    max_pool_3d = lambda x: F.max_pool3d(_pad_same(x, ps, value=-float('inf')), ps, stride=1)
 
-    # create a uniform convolutional layer
-    conv_uniform = tf.keras.layers.Conv3D(1, tuple(roisize), strides=(1, 1, 1), padding="same")
-    conv_uniform.build(input_shape=(None, imagesize[-3],imagesize[-2], imagesize[-1], 1))
-    kernel = np.ones(tuple(roisize)+(1,1))
-    bias = np.zeros(1)
-    conv_uniform.set_weights([kernel,bias])
+    # uniform convolution
+    rs = tuple(int(r) for r in roisize)
+    k2 = torch.ones((1,1)+rs, device=DEVICE)
+    conv_uniform = lambda x: F.conv3d(_pad_same(x, rs), k2)
 
     return conv3d, max_pool_3d, conv_uniform
 
 def find_peaks_3d(imgin,conv3d,max_pool_3d,conv_uniform,thresh,roisize):
     # apply gaussian difference filter
-    img = np.reshape(imgin,imgin.shape+(1,))
+    img = totensor(np.asarray(imgin, dtype=np.float32))[:, None]
     imgconv = conv3d(img)
     # apply max pooling
     imgmax = max_pool_3d(imgconv)
     # find local maxima
-    mask = tf.math.equal(imgmax,imgconv)
-    locmax = tf.cast(mask,tf.float32) * imgconv
-    thresh = np.quantile(locmax[mask],1-1e-3) * thresh
-    # remove overlapping peaks
-    locmax1= tf.cast(tf.math.greater(locmax,thresh),tf.float32)
-    #locmaxf = conv_uniform(locmax1)
-    #locmax1 = locmaxf*locmax1
-    #coords = tf.where((locmax1>0)&(locmax1<2))
-    coords = tf.where((locmax1>0))
-    coords = np.array(coords[:,:-1])
+    mask = imgmax == imgconv
+    locmax = mask.float() * imgconv
+    thresh = np.quantile(tonumpy(locmax[mask]),1-1e-3) * thresh
+    locmax1 = (locmax > thresh).float()
+    coords = torch.nonzero(locmax1 > 0)
+    coords = tonumpy(coords)[:, [0,2,3,4]]
     # remove peaks at the image border
     sz = roisize
     mask = (coords[:,-3]-sz[-3]//2 >=0) & (coords[:,-3]-sz[-3]//2+sz[-3] <= imgin.shape[-3]) & (coords[:,-2]-sz[-2]//2 >=0) & (coords[:,-2]-sz[-2]//2+sz[-2] <= imgin.shape[-2]) & (coords[:,-1]-sz[-1]//2 >=0) & (coords[:,-1]-sz[-1]//2+sz[-1] <= imgin.shape[-1])
@@ -219,52 +281,46 @@ def find_peaks_3d(imgin,conv3d,max_pool_3d,conv_uniform,thresh,roisize):
     return coords
 
 def gen_layers(imagesize,sigma,poolsize,roisize):
-    # create a gaussian difference convolutional layer
-    kernelsize = tuple(np.array(sigma)*3+1)
-    conv2d = tf.keras.layers.Conv2D(1, kernelsize, strides=(1, 1), padding="same")
-    conv2d.build(input_shape=(None, imagesize[-2], imagesize[-1], 1))
+    # gaussian difference convolution
+    kernelsize = tuple(int(k) for k in np.array(sigma)*3+1)
     kernel = np.zeros(kernelsize)
     cc = np.array(kernelsize)//2
     kernel[cc[0],cc[1]] = 1
     kernel = gaussian_filter(kernel, list(np.array(sigma)*0.75))-gaussian_filter(kernel, sigma)
-    kernel = kernel.reshape(kernel.shape+(1,1))
-    bias = np.zeros(1)
-    conv2d.set_weights([kernel,bias])
+    k1 = totensor(kernel).reshape((1,1)+kernelsize)
+    conv2d = lambda x: F.conv2d(_pad_same(x, kernelsize), k1)
 
-    # create a max pooling layer
-    max_pool_2d = tf.keras.layers.MaxPooling2D(pool_size=tuple(poolsize),strides=(1, 1), padding="same")
+    # max pooling, stride 1, 'same'
+    ps = tuple(int(p) for p in poolsize)
+    max_pool_2d = lambda x: F.max_pool2d(_pad_same(x, ps, value=-float('inf')), ps, stride=1)
 
-    # create a uniform convolutional layer
-    roisize = np.int64(np.array(roisize)*2.0)
-    conv_uniform = tf.keras.layers.Conv2D(1, tuple(roisize), strides=(1, 1), padding="same")
-    conv_uniform.build(input_shape=(None, imagesize[-2], imagesize[-1], 1))
-    kernel = np.ones(tuple(roisize)+(1,1))
-    bias = np.zeros(1)
-    conv_uniform.set_weights([kernel,bias])
+    # uniform convolution over twice the roi size
+    rs = tuple(int(r) for r in np.int64(np.array(roisize)*2.0))
+    k2 = torch.ones((1,1)+rs, device=DEVICE)
+    conv_uniform = lambda x: F.conv2d(_pad_same(x, rs), k2)
 
     return conv2d, max_pool_2d, conv_uniform
 
 def find_peaks(imgin,conv2d,max_pool_2d,conv_uniform,thresh,roisize):
     # apply gaussian difference filter
-    img = np.reshape(imgin,imgin.shape+(1,))
+    img = totensor(np.asarray(imgin, dtype=np.float32))[:, None]
     imgconv = conv2d(img)
     # apply max pooling
     imgmax = max_pool_2d(imgconv)
     # find local maxima
-    mask = tf.math.equal(imgmax,imgconv)
-    locmax = tf.cast(mask,tf.float32) * imgconv
-    thresh = np.quantile(locmax[mask],1-1e-3) * thresh
+    mask = imgmax == imgconv
+    locmax = mask.float() * imgconv
+    thresh = np.quantile(tonumpy(locmax[mask]),1-1e-3) * thresh
     # remove overlapping peaks
-    locmax1= tf.cast(tf.math.greater(locmax,thresh),tf.float32)
+    locmax1 = (locmax > thresh).float()
     locmaxf = conv_uniform(locmax1)
     locmax1 = locmaxf*locmax1
-    coords = tf.where((locmax1>0)&(locmax1<2))
-    coords = np.array(coords[:,:-1])
+    coords = torch.nonzero((locmax1>0)&(locmax1<2))
+    coords = tonumpy(coords)[:, [0,2,3]]
     # remove peaks at the image border
     sz = roisize
-    mask = (coords[:,1]-sz[0]//2 >=0) & (coords[:,1]-sz[0]//2+sz[0] <= img.shape[1]) & (coords[:,2]-sz[1]//2 >=0) & (coords[:,2]-sz[1]//2+sz[1] <= img.shape[2])
+    mask = (coords[:,1]-sz[0]//2 >=0) & (coords[:,1]-sz[0]//2+sz[0] <= imgin.shape[-2]) & (coords[:,2]-sz[1]//2 >=0) & (coords[:,2]-sz[1]//2+sz[1] <= imgin.shape[-1])
     coords = coords[mask]
-    # crop rois
 
     return coords
     

@@ -9,7 +9,7 @@ import matplotlib.pyplot as plt
 #from .. import imagetools as nip
 from .. import utilities as util
 from tkinter import messagebox as mbox
-from scipy.ndimage.filters import uniform_filter
+from scipy.ndimage import uniform_filter
 import sys
 
 from .PreprocessedImageDataInterface_file import PreprocessedImageDataInterface

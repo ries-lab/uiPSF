@@ -2,7 +2,7 @@ from abc import ABCMeta, abstractmethod
 import pickle
 
 import numpy as np
-import tensorflow as tf
+import torch
 import scipy.special as spf
 
 from ..data_representation.PreprocessedImageDataInterface_file import PreprocessedImageDataInterface
@@ -27,7 +27,7 @@ class PSFInterface():
         raise NotImplementedError("You need to implement a 'calc_initials' method in your psf class.")
 
     @abstractmethod
-    def calc_forward_images(self, variables: list) -> tf.Tensor:
+    def calc_forward_images(self, variables: list) -> torch.Tensor:
         """
         Calculates the forward images.
         """
@@ -129,18 +129,18 @@ class PSFInterface():
         self.paramxy = im.prechirpz1(kpixelsize,pixelsize_x,pixelsize_y,xsz,Lx)
 
         self.aperture = np.complex64(kr<1)
-        pupil = self.aperture*apoid
-        pupil = tf.cast(pupil,tf.complex64)
-        if fieldtype=='scalar':
-            psfA = im.cztfunc1(pupil,self.paramxy)   
-            self.normf = np.complex64(1/np.sum(psfA*np.conj(psfA)))
-        else:
-            I_res = 0.0
-            for h in self.dipole_field:
-                PupilFunction = pupil*h
-                psfA = im.cztfunc1(PupilFunction,self.paramxy)       
-                I_res += psfA*tf.math.conj(psfA)
-            self.normf = np.complex64(1/np.sum(I_res))
+        pupil = im.totensor(np.complex64(self.aperture*apoid))
+        with torch.no_grad():
+            if fieldtype=='scalar':
+                psfA = im.cztfunc1(pupil,self.paramxy)   
+                self.normf = np.complex64(1/im.tonumpy(torch.sum(psfA*torch.conj(psfA))))
+            else:
+                I_res = 0.0
+                for h in self.dipole_field:
+                    PupilFunction = pupil*im.totensor(h)
+                    psfA = im.cztfunc1(PupilFunction,self.paramxy)       
+                    I_res += psfA*torch.conj(psfA)
+                self.normf = np.complex64(1/im.tonumpy(torch.sum(I_res)))
         #if datatype == 'bead':
         #    self.Zrange = -1*np.linspace(-Nz/2+0.5,Nz/2-0.5,Nz,dtype=np.complex64).reshape((Nz,1,1))
         #elif datatype == 'insitu':
@@ -168,7 +168,7 @@ class PSFInterface():
 
     def calnorm(self,pupil):
         psfA = im.cztfunc1(pupil,self.paramxy)   
-        normf = tf.math.real(tf.reduce_sum(psfA*tf.math.conj(psfA)))
+        normf = torch.real(torch.sum(psfA*torch.conj(psfA)))
         return normf
         
     def gen_bead_kernel(self,isVolume = False):
@@ -205,7 +205,7 @@ class PSFInterface():
             kernel = np.float32(kernel)
         else:
             kernel = np.ones((Nz,Ly,Lx),dtype=np.float32)
-        self.bead_kernel = tf.complex(kernel,0.0)
+        self.bead_kernel = im.complex_(kernel)
 
         return 
 
@@ -230,24 +230,24 @@ class PSFInterface():
 
     def phaseRamp(self,pos):
         if pos.shape[1]==2:
-            shiftphase = 1j*2*np.pi*(self.kxv*pos[:,1]+self.kyv*pos[:,0])
+            shiftphase = 1j*2*np.pi*(im.totensor(self.kxv)*pos[:,1]+im.totensor(self.kyv)*pos[:,0])
         if pos.shape[1]==3:
-            shiftphase = 1j*2*np.pi*(self.kxv*pos[:,2]+self.kyv*pos[:,1]+self.kzv*pos[:,0])
+            shiftphase = 1j*2*np.pi*(im.totensor(self.kxv)*pos[:,2]+im.totensor(self.kyv)*pos[:,1]+im.totensor(self.kzv)*pos[:,0])
 
-        return tf.exp(shiftphase)
+        return torch.exp(shiftphase)
 
     def applyDrfit(self,psfin,gxy):
-        otf2d = im.fft2d(tf.complex(psfin,0.0))
+        otf2d = im.fft2d(im.complex_(psfin))
         if self.data.skew_const:
             sk = np.array([self.data.skew_const],dtype=np.float32)+np.zeros(gxy.shape,dtype=np.float32)
             sk = np.reshape(sk,sk.shape+(1,1,1))
-            dxy = tf.complex(-sk*self.zv+tf.round(sk*self.zv),0.0) 
+            dxy = im.complex_(-sk*self.zv+np.round(sk*self.zv)) 
             shiftphase = self.phaseRamp(dxy)
 
         else:
-            gxy = tf.complex(tf.reshape(gxy,gxy.shape+(1,1,1)),0.0)*self.zv
+            gxy = im.complex_(torch.reshape(im.totensor(gxy),tuple(gxy.shape)+(1,1,1)))*im.totensor(self.zv)
             shiftphase = self.phaseRamp(gxy)
-        psf_shift = tf.math.real(im.ifft2d(otf2d*shiftphase))
+        psf_shift = torch.real(im.ifft2d(otf2d*shiftphase))
 
         return psf_shift
 
@@ -282,3 +282,20 @@ class PSFInterface():
 
         return I, A, B, phi
 
+
+    def tconst(self, name):
+        """Attribute `name` (a numpy constant set by calpupilfield etc.) as a tensor on the
+        compute device, cached until the attribute is replaced."""
+        cache = self.__dict__.setdefault('_tcache', {})
+        val = getattr(self, name)
+        hit = cache.get(name)
+        if hit is None or hit[0] is not val:
+            hit = (val, im.totensor(val))
+            cache[name] = hit
+        return hit[1]
+
+    def __getstate__(self):
+        # tensors on the GPU should not end up in pickles
+        state = self.__dict__.copy()
+        state.pop('_tcache', None)
+        return state

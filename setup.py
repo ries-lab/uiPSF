@@ -37,12 +37,10 @@ setup(
             "numpy",
             "scipy",
             "matplotlib",
-            "tensorflow==2.10",
-            "tensorflow-probability==0.18",
+            "torch",
             "scikit-image",
             "tqdm",
             "czifile",
-            "hdfdict",
             "dotted_dict",
             "omegaconf",
             "ipykernel"

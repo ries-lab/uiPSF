@@ -11,7 +11,8 @@ import time
 import numpy as np
 import scipy as sp
 import scipy.optimize as optimize
-import tensorflow as tf
+import torch
+from . import utilities as im
 import sys
 import tkinter as tk
 from tkinter import messagebox as mbox
@@ -20,7 +21,7 @@ class OptimizerABC:
     """
     Abstract base class for optimizers. It ensures consistency and compatability between Fitters and Optimizers.
     Core function is 'minimize' which is called by the fitter. The rest is handled by the optimizer.
-    Allows to use different TensorFLow optimizers and also the L-BFGS-B optimizer from scipy.
+    Allows to use different PyTorch optimizers and also the L-BFGS-B optimizer from scipy.
     Is basically a wraper around those optimizers to call them similarly in the Fitter.
     Defines an interface for other optimizers (basically the minimize function) that self-made optimizers must fulfill.
     """
@@ -49,29 +50,26 @@ class OptimizerABC:
         """
         raise NotImplementedError("You need to implement a 'create_actual_optimizer' method in your optimizer class.")
 
-    def minimize(self, objective, variables, pbar):
+    def minimize(self, objective, variables, varinfo=None, pbar=None):
         """
         Adapts the given variables in a way that minimizes the given objective.
         Returns the new state of the variables after the optimization.
         """
-        variables = [tf.Variable(variable) for variable in variables]
+        variables = [im.totensor(np.asarray(v, dtype=np.float32)).requires_grad_(True) for v in variables]
+        opt = self.opt(variables)
 
         for step in range(self.maxiter):
             start = time.time()
-            with tf.GradientTape() as tape:
-                tape.watch(variables)
-                loss = objective(variables)
-            pbar.update(1)
-            #self.write_output(step, loss)
-            pbar.set_description("current loss %f" % loss)
-            gradients = tape.gradient(loss, variables)
-            self.opt.apply_gradients(zip(gradients, variables))     
+            opt.zero_grad()
+            loss = objective(variables, self.mu)
+            loss.backward()
+            opt.step()
+            if pbar is not None:
+                pbar.postfix[-1]['loss'] = loss.item()
+                pbar.update(1)
+            self.update_history(step+1, time.time()-start, loss.item())
 
-            self.update_history(step+1, time.time()-start, loss.numpy())
-
-        #self.write_output(self.maxiter, objective(variables), True)
-
-        result_variables = [variable.numpy() for variable in variables]
+        result_variables = [im.tonumpy(variable) for variable in variables]
 
         return result_variables
 
@@ -91,7 +89,7 @@ class OptimizerABC:
         self.print_step_size =  np.max((np.round(self.maxiter / 10).astype(np.int32),20))
         if (step % self.print_step_size == 0) or do_anyway:
             #tf.print(f"[{step:5}/{self.maxiter}]  loss={loss:>8.2f} ")
-            tf.print("step:",step,"loss:",loss)
+            print("step:",step,"loss:",float(loss))
         return
 
     def update_history(self, step, time, loss):
@@ -102,141 +100,93 @@ class OptimizerABC:
         self.history.append([step, time, loss])
         return
 
+def _torch_optimizer(cls, **kw):
+    """Returns a factory params -> torch optimizer (variables are created in minimize)."""
+    return lambda params: cls(params, **kw)
+
+
 class Adadelta(OptimizerABC):
     """
-    Wrapper around TensorFlows Adadelta optimizer.
+    Wrapper around PyTorch's Adadelta optimizer.
     """
-    def __init__(self, maxiter, learning_rate=0.001, rho=0.95, epsilon=1e-07,
-                name='Adadelta', **kwargs) -> None:
-        options = locals().copy()
-        del options['self']
-        del options['maxiter']
-        del options['kwargs']
-        del options['__class__']
-        super().__init__(maxiter, options, kwargs)
+    def __init__(self, maxiter, learning_rate=0.001, rho=0.95, epsilon=1e-07, **kwargs) -> None:
+        self._kw = dict(lr=learning_rate, rho=rho, eps=epsilon, **kwargs)
+        super().__init__(maxiter, {}, {})
 
     def create_actual_optimizer(self, options, kwargs):
-        return tf.optimizers.Adadelta(**options, **kwargs)
+        return _torch_optimizer(torch.optim.Adadelta, **self._kw)
 
 
 class Adagrad(OptimizerABC):
     """
-    Wrapper around TensorFlows Adagrad optimizer.
+    Wrapper around PyTorch's Adagrad optimizer.
     """
-    def __init__(self, maxiter, learning_rate=0.001, initial_accumulator_value=0.1, epsilon=1e-07,
-                name='Adagrad', **kwargs) -> None:
-        options = locals().copy()
-        del options['self']
-        del options['maxiter']
-        del options['kwargs']
-        del options['__class__']
-        super().__init__(maxiter, options, kwargs)
+    def __init__(self, maxiter, learning_rate=0.001, initial_accumulator_value=0.1, epsilon=1e-07, **kwargs) -> None:
+        self._kw = dict(lr=learning_rate, initial_accumulator_value=initial_accumulator_value, eps=epsilon, **kwargs)
+        super().__init__(maxiter, {}, {})
 
     def create_actual_optimizer(self, options, kwargs):
-        return tf.optimizers.Adagrad(**options, **kwargs)
+        return _torch_optimizer(torch.optim.Adagrad, **self._kw)
 
 
 class Adam(OptimizerABC):
     """
-    Wrapper around TensorFlows Adam optimizer.
+    Wrapper around PyTorch's Adam optimizer.
     """
-    def __init__(self, maxiter, learning_rate=0.001, beta_1=0.9, beta_2=0.999, epsilon=1e-07, amsgrad=False,
-                name='Adam', **kwargs) -> None:
-        options = locals().copy()
-        del options['self']
-        del options['maxiter']
-        del options['kwargs']
-        del options['__class__']
-        super().__init__(maxiter, options, kwargs)
+    def __init__(self, maxiter, learning_rate=0.001, beta_1=0.9, beta_2=0.999, epsilon=1e-07, amsgrad=False, **kwargs) -> None:
+        self._kw = dict(lr=learning_rate, betas=(beta_1, beta_2), eps=epsilon, amsgrad=amsgrad, **kwargs)
+        super().__init__(maxiter, {}, {})
 
     def create_actual_optimizer(self, options, kwargs):
-        return tf.optimizers.Adam(**options, **kwargs)
+        return _torch_optimizer(torch.optim.Adam, **self._kw)
 
 
 class Adamax(OptimizerABC):
     """
-    Wrapper around TensorFlows Adamax optimizer.
+    Wrapper around PyTorch's Adamax optimizer.
     """
-    def __init__(self, maxiter, learning_rate=0.001, beta_1=0.9, beta_2=0.999, epsilon=1e-07, 
-                name='Adamax', **kwargs) -> None:
-        options = locals().copy()
-        del options['self']
-        del options['maxiter']
-        del options['kwargs']
-        del options['__class__']
-        super().__init__(maxiter, options, kwargs)
+    def __init__(self, maxiter, learning_rate=0.001, beta_1=0.9, beta_2=0.999, epsilon=1e-07, **kwargs) -> None:
+        self._kw = dict(lr=learning_rate, betas=(beta_1, beta_2), eps=epsilon, **kwargs)
+        super().__init__(maxiter, {}, {})
 
     def create_actual_optimizer(self, options, kwargs):
-        return tf.optimizers.Adamax(**options, **kwargs)
-
-
-class Ftrl(OptimizerABC):
-    """
-    Wrapper around TensorFlows Ftrl optimizer.
-    """
-    def __init__(self, maxiter, learning_rate=0.001, learning_rate_power=-0.5, initial_accumulator_value=0.1,
-                l1_regularization_strength=0.0, l2_regularization_strength=0.0,
-                name='Ftrl', l2_shrinkage_regularization_strength=0.0, beta=0.0, **kwargs) -> None:
-        options = locals().copy()
-        del options['self']
-        del options['maxiter']
-        del options['kwargs']
-        del options['__class__']
-        super().__init__(maxiter, options, kwargs)
-
-    def create_actual_optimizer(self, options, kwargs):
-        return tf.optimizers.Ftrl(**options, **kwargs)
+        return _torch_optimizer(torch.optim.Adamax, **self._kw)
 
 
 class Nadam(OptimizerABC):
     """
-    Wrapper around TensorFlows Nadam optimizer.
+    Wrapper around PyTorch's NAdam optimizer.
     """
-    def __init__(self, maxiter, learning_rate=0.001, beta_1=0.9, beta_2=0.999, epsilon=1e-07,
-                name='Nadam', **kwargs) -> None:
-        options = locals().copy()
-        del options['self']
-        del options['maxiter']
-        del options['kwargs']
-        del options['__class__']
-        super().__init__(maxiter, options, kwargs)
+    def __init__(self, maxiter, learning_rate=0.001, beta_1=0.9, beta_2=0.999, epsilon=1e-07, **kwargs) -> None:
+        self._kw = dict(lr=learning_rate, betas=(beta_1, beta_2), eps=epsilon, **kwargs)
+        super().__init__(maxiter, {}, {})
 
     def create_actual_optimizer(self, options, kwargs):
-        return tf.optimizers.Nadam(**options, **kwargs)
+        return _torch_optimizer(torch.optim.NAdam, **self._kw)
 
 
 class RMSprop(OptimizerABC):
     """
-    Wrapper around TensorFlows RMSprop optimizer.
+    Wrapper around PyTorch's RMSprop optimizer.
     """
-    def __init__(self, maxiter, learning_rate=0.001, rho=0.9, momentum=0.0, epsilon=1e-07, centered=False,
-                name='RMSprop', **kwargs) -> None:
-        options = locals().copy()
-        del options['self']
-        del options['maxiter']
-        del options['kwargs']
-        del options['__class__']
-        super().__init__(maxiter, options, kwargs)
+    def __init__(self, maxiter, learning_rate=0.001, rho=0.9, momentum=0.0, epsilon=1e-07, centered=False, **kwargs) -> None:
+        self._kw = dict(lr=learning_rate, alpha=rho, momentum=momentum, eps=epsilon, centered=centered, **kwargs)
+        super().__init__(maxiter, {}, {})
 
     def create_actual_optimizer(self, options, kwargs):
-        return tf.optimizers.RMSprop(**options, **kwargs)
+        return _torch_optimizer(torch.optim.RMSprop, **self._kw)
 
 
 class SGD(OptimizerABC):
     """
-    Wrapper around TensorFlows SGD optimizer.
+    Wrapper around PyTorch's SGD optimizer.
     """
-    def __init__(self, maxiter, learning_rate=0.01, momentum=0.0, nesterov=False,
-                name='SGD', **kwargs) -> None:
-        options = locals().copy()
-        del options['self']
-        del options['maxiter']
-        del options['kwargs']
-        del options['__class__']
-        super().__init__(maxiter, options, kwargs)
+    def __init__(self, maxiter, learning_rate=0.01, momentum=0.0, nesterov=False, **kwargs) -> None:
+        self._kw = dict(lr=learning_rate, momentum=momentum, nesterov=nesterov, **kwargs)
+        super().__init__(maxiter, {}, {})
 
     def create_actual_optimizer(self, options, kwargs):
-        return tf.optimizers.SGD(**options, **kwargs)
+        return _torch_optimizer(torch.optim.SGD, **self._kw)
 
 
 class L_BFGS_B(OptimizerABC):
@@ -318,7 +268,7 @@ class L_BFGS_B(OptimizerABC):
         for variable in variables:
             shape = variable.shape
             self.shapes.append(shape)
-            self.lengths.append(np.product(shape))
+            self.lengths.append(int(np.prod(shape)))
             self.dtypes.append(variable.dtype)
             flat_variables.append(variable.flatten())
 
@@ -344,14 +294,14 @@ class L_BFGS_B(OptimizerABC):
         """
         Reconstructs/reshapes the current state of the variables from the current guess
         of the optimizer (var vector). Called in each iteration of the optimization
-        and therefore implemented with tensorflow.
+        and therefore implemented with torch (name kept for compatibility).
         """
         variables = [None] * len(self.shapes)
         idx_count = 0
 
         for i, (shape, length, dtype) in enumerate(zip(self.shapes, self.lengths, self.dtypes)):
             variable = var[idx_count : idx_count+length]
-            variables[i] = tf.cast(tf.reshape(variable, shape), dtype) # dtypes probably not needed anymore (see above)
+            variables[i] = torch.reshape(variable, tuple(shape))
             idx_count += length
 
         return variables
@@ -359,17 +309,18 @@ class L_BFGS_B(OptimizerABC):
     def objective_wrapper_for_optimizer(self, var,varinfo, pbar,start_time):
         """
         Wrapper around the actual objective. This is needed since the L-BFGS-B implementation is based
-        on Fortran code that needs double precision (float64) whereas tensorflow
-        works with single precision (float32).
+        on Fortran code that needs double precision (float64) whereas the torch
+        model works with single precision (float32).
         """
-        return [np.real(tensor.numpy()).astype(np.float64) for tensor in self.objective_wrapper_for_gradient(tf.cast(var, tf.float32),varinfo,pbar,start_time)]
+        var = im.totensor(np.asarray(var, dtype=np.float32))
+        loss, grad = self.objective_wrapper_for_gradient(var,varinfo,pbar,start_time)
+        return [np.real(im.tonumpy(t)).astype(np.float64) for t in (loss, grad)]
 
-    #@tf.function
     def objective_wrapper_for_gradient(self, var, varinfo,pbar,start_time=None):
         """
-        Another wrapper around the actual objective. Needed to allow graient calculation
-        via tf.function decorator. When working with tf.GradientTape() this can probabaly
-        be done in first wrapper.
+        Evaluates the objective in batches of rois and returns the total loss and the gradient
+        with respect to the flattened variable vector. Per-roi ('Nfit') variables get the
+        gradient of their own batch, shared variables the batch-size weighted sum.
         """
         
         loss = 0.0
@@ -392,74 +343,33 @@ class L_BFGS_B(OptimizerABC):
                     var1[k] = variables[k]
                     if i == 0:
                         grad[k] = 0.0
-                    
-            with tf.GradientTape() as tape:
-                tape.watch(var1)
-                loss1 = self.objective(var1,self.mu,ind[i:i+2])
-            w1 = var1[0].shape[0]/Nfit
-            loss = loss + loss1*w1   
-            grad1 = tape.gradient(loss1, var1)
+                # leaf copies, so gradients are taken with respect to this batch only
+                var1[k] = var1[k].detach().clone().requires_grad_(True)
 
-            for k in range(Np):
-                if grad1[k] is None:
-                    grad1[k] = var1[k]*0
-                    
+            loss1 = self.objective(var1,self.mu,ind[i:i+2])
+            w1 = var1[0].shape[0]/Nfit
+            loss = loss + loss1.detach()*w1   
+            grad1 = torch.autograd.grad(loss1, var1, allow_unused=True)
+            grad1 = [torch.zeros_like(v) if g is None else g for g, v in zip(grad1, var1)]
+
             for k in range(Np):
                 if varinfo[k]['type']=='Nfit':
                     if grad[k] is None:
                         grad[k] = grad1[k]
                     else:
-                        grad[k] = tf.concat((grad[k],grad1[k]),axis=varinfo[k]['id'])
+                        grad[k] = torch.cat((grad[k],grad1[k]),dim=varinfo[k]['id'])
                 else:
                     grad[k] = grad[k]+grad1[k]*w1
 
 
-        pbar.postfix[-1]['loss'] = loss
+        pbar.postfix[-1]['loss'] = float(loss)
         pbar.postfix[-1]['time'] = start_time +pbar._time()-pbar.start_t
         pbar.update(1)
-        #pbar.set_description("current loss %f" % loss)
-        self.update_history(self.step+1, time.time()-start, loss.numpy())
+        self.update_history(self.step+1, time.time()-start, float(loss))
         self.step += 1
-        # while using tf.function one maybe needs to do something like:
-        # tf.py_function(self.history.append, inp=[loss], Tout=[])
-        gradvec = tf.reshape(grad[0],[-1])
-        for g in grad[1:]:
-            gradvec = tf.concat((gradvec,tf.reshape(g,[-1])),axis = 0)
+        gradvec = torch.cat([torch.reshape(g,[-1]) for g in grad])
         
         self.mu*=self.rate
         self.mu = np.min([1e7,self.mu])
         return loss, gradvec
-        
-    def objective_wrapper_for_gradient_copy(self, var, pbar,start_time=None):
-        """
-        Another wrapper around the actual objective. Needed to allow graient calculation
-        via tf.function decorator. When working with tf.GradientTape() this can probabaly
-        be done in first wrapper.
-        """
-
-        start = time.time()
-        with tf.GradientTape() as tape:
-            tape.watch(var)
-            variables = self.reshape_variables_tf(var)
-            loss = self.objective(variables)
-        #self.write_output(self.step, loss)
-        
-        pbar.postfix[-1]['loss'] = loss
-        pbar.postfix[-1]['time'] = start_time +pbar._time()-pbar.start_t
-        pbar.update(1)
-        #pbar.set_description("current loss %f" % loss)
-        self.update_history(self.step+1, time.time()-start, loss.numpy())
-        self.step += 1
-        # while using tf.function one maybe needs to do something like:
-        # tf.py_function(self.history.append, inp=[loss], Tout=[])
-        grad = tape.gradient(loss, var)  
-
-        #gpu = tf.config.list_physical_devices('GPU')
-        #memlimit = int(6.7e9)
-        
-        #if gpu:
-        #    meminfo = tf.config.experimental.get_memory_info('GPU:0')
-        #    if meminfo['peak']>memlimit:
-        #        raise MemoryError('GPU is out of memory, reduce number of beads')
-        return loss, grad
         

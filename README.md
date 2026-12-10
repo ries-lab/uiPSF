@@ -35,6 +35,14 @@ conda activate psfinv
 pip install -e .
 ```
 
+## PyTorch branch (`pytorch`)
+This branch replaces TensorFlow by PyTorch. So far only in-situ PSF learning for single-channel data
+(`psftype='insitu'`, `channeltype='1ch'`, i.e. `PSFZernikeBased_vector_smlm`) is ported; the other PSF types
+raise `NotImplementedError` until they are ported.
+1. Install PyTorch for your CUDA version (see [pytorch.org](https://pytorch.org/get-started/locally/)), then `pip install -e .`
+2. Linux, GPU spline localization: the compiled fitters in `source/mleFit_LM_so` link against `libcudart.so.11.0`.
+   If CUDA 11 is not installed, `pip install nvidia-cuda-runtime-cu11`; it is loaded automatically. Without it the CPU fitter is used.
+
 ## Mac
 1. Install [miniconda](https://docs.conda.io/en/latest/miniconda.html) for Mac.
 2. Open Terminal and follow the [installation for Windows](#Windows) to install the uiPSF package. Only the CPU version is supported. 

@@ -1,7 +1,7 @@
 import numpy as np
 import scipy as sp
-import tensorflow as tf
-from scipy.ndimage.filters import gaussian_filter
+import torch
+from scipy.ndimage import gaussian_filter
 from .PSFInterface_file import PSFInterface
 from ..data_representation.PreprocessedImageDataInterface_file import PreprocessedImageDataInterface
 from ..loss_functions import mse_real_zernike_smlm
@@ -167,77 +167,83 @@ class PSFZernikeBased_vector_smlm(PSFInterface):
         Shifting is done by Fourier transform and applying a phase ramp.
         """
         pos, backgrounds, intensities, Zcoeff, sigma, stagepos, stagetilt = variables
+        dev = im.DEVICE
+        Zk = self.tconst('Zk')
         c1 = self.spherical_terms
         n_max = self.n_max_mag
         Nk = np.min(((n_max+1)*(n_max+2)//2,self.Zk.shape[0]))
         mask = c1<Nk
         c1 = c1[mask]
         if self.options.model.symmetric_mag:
-            pupil_mag = tf.reduce_sum(self.Zk[c1]*tf.gather(Zcoeff[0],indices=c1)*self.weight[4],axis=0)
+            c1 = torch.as_tensor(c1, device=dev)
+            pupil_mag = torch.sum(Zk[c1]*Zcoeff[0][c1]*self.weight[4],dim=0)
         else:
             if self.options.model.zernike_nl:
                 c2 = self.noll_index
                 if np.min(c2)>0:
                     c2 = np.concatenate(([0],c2))
                 mask = c2<Nk
-                c2 = c2[mask]
-                pupil_mag = tf.reduce_sum(self.Zk[c2]*tf.gather(Zcoeff[0],indices=c2)*self.weight[4],axis=0)
+                c2 = torch.as_tensor(c2[mask], device=dev)
+                pupil_mag = torch.sum(Zk[c2]*Zcoeff[0][c2]*self.weight[4],dim=0)
             else:
-                pupil_mag = tf.reduce_sum(self.Zk[0:Nk]*Zcoeff[0][0:Nk]*self.weight[4],axis=0)
-        pupil_mag = tf.math.maximum(pupil_mag,0.0)
+                pupil_mag = torch.sum(Zk[0:Nk]*Zcoeff[0][0:Nk]*self.weight[4],dim=0)
+        pupil_mag = torch.clamp(pupil_mag,min=0.0)
         
 
         if self.options.model.zernike_nl:
-            pupil_phase = tf.reduce_sum(self.Zk[self.noll_index]*tf.gather(Zcoeff[1],indices=self.noll_index)*self.weight[3],axis=0)
+            nidx = torch.as_tensor(self.noll_index, device=dev)
+            pupil_phase = torch.sum(Zk[nidx]*Zcoeff[1][nidx]*self.weight[3],dim=0)
         else:
-            pupil_phase = tf.reduce_sum(self.Zk[3:]*Zcoeff[1][3:]*self.weight[3],axis=0)
+            pupil_phase = torch.sum(Zk[3:]*Zcoeff[1][3:]*self.weight[3],dim=0)
         
-        pupil = tf.complex(pupil_mag*tf.math.cos(pupil_phase),pupil_mag*tf.math.sin(pupil_phase))*self.aperture*self.apoid                
-        pos = tf.complex(tf.reshape(pos*self.weight[2],pos.shape+(1,1)),0.0)
+        pupil = torch.complex(pupil_mag*torch.cos(pupil_phase),pupil_mag*torch.sin(pupil_phase))*self.tconst('aperture')*self.tconst('apoid')
+        pos = im.complex_(torch.reshape(pos*self.weight[2],tuple(pos.shape)+(1,1)))
 
-        cor = np.reshape(np.float32(self.data.centers[self.ind[0]:self.ind[1]]),(-1,2,1,1))
+        cor = im.totensor(np.reshape(np.float32(self.data.centers[self.ind[0]:self.ind[1]]),(-1,2,1,1)))
         if self.options.insitu.var_stagepos:
-            #stagepos = tf.complex(stagepos*self.weight[5],0.0)
-            stpos = stagepos*self.weight[5] + (self.init_stagetilt[-1]*cor[:,-1] + self.init_stagetilt[-2]*cor[:,-2])*self.weight[6]
-            stpos = tf.math.maximum(stpos,0.0)
-            stagepos = tf.complex(stpos,0.0)
+            stagetilt0 = self.tconst('init_stagetilt')
+            stpos = stagepos*self.weight[5] + (stagetilt0[-1]*cor[:,-1] + stagetilt0[-2]*cor[:,-2])*self.weight[6]
+            stpos = torch.clamp(stpos,min=0.0)
+            stagepos = im.complex_(stpos)
         else:
-            stagepos = tf.complex(self.init_stagepos*self.weight[5],0.0)
+            stagepos = im.complex_(self.init_stagepos*self.weight[5])
 
-        phiz = 1j*2*np.pi*(self.kz_med*pos[:,0]*self.zweight[self.ind[0]:self.ind[1]]-self.kz*stagepos)
-        phixy = 1j*2*np.pi*self.ky*pos[:,1]+1j*2*np.pi*self.kx*pos[:,2]
-        I_res = 0.0
-        if self.polarization_type is None:
-            for h in self.dipole_field:
-                PupilFunction = pupil*tf.exp(phiz+phixy)*h
-                psfA = im.cztfunc1(PupilFunction,self.paramxy)      
-                I_res += psfA*tf.math.conj(psfA)*self.normf
-        if self.polarization_type == 'Ex':
-            for h in self.dipole_field[:3]:
-                PupilFunction = pupil*tf.exp(phiz+phixy)*h
-                psfA = im.cztfunc1(PupilFunction,self.paramxy)      
-                I_res += psfA*tf.math.conj(psfA)*self.normf
-        if self.polarization_type == 'Ey':
-            for h in self.dipole_field[3:]:
-                PupilFunction = pupil*tf.exp(phiz+phixy)*h
-                psfA = im.cztfunc1(PupilFunction,self.paramxy)      
-                I_res += psfA*tf.math.conj(psfA)*self.normf
+        zweight = im.totensor(self.zweight[self.ind[0]:self.ind[1]])
+        phiz = 1j*2*np.pi*(self.tconst('kz_med')*pos[:,0]*zweight-self.tconst('kz')*stagepos)
+        phixy = 1j*2*np.pi*self.tconst('ky')*pos[:,1]+1j*2*np.pi*self.tconst('kx')*pos[:,2]
+        I_res = self._intensity(pupil*torch.exp(phiz+phixy))
 
         bin = self.options.model.bin
         if not self.options.model.var_blur:
-            sigma = self.init_sigma
-        filter2 = tf.exp(-2*sigma[1]*sigma[1]*self.kspace_x-2*sigma[0]*sigma[0]*self.kspace_y)
-        filter2 = tf.complex(filter2/tf.reduce_max(filter2),0.0)
-        I_blur = im.ifft2d(im.fft2d(I_res)*filter2)
-        I_blur = tf.expand_dims(tf.math.real(I_blur),axis=-1)
-        kernel = np.ones((bin,bin,1,1),dtype=np.float32)
-        I_blur_bin = tf.nn.convolution(I_blur,kernel,strides=(1,bin,bin,1),padding='SAME',data_format='NHWC')
+            sigma = im.totensor(self.init_sigma)
+        filter2 = torch.exp(-2*sigma[1]*sigma[1]*self.tconst('kspace_x')-2*sigma[0]*sigma[0]*self.tconst('kspace_y'))
+        filter2 = im.complex_(filter2/torch.max(filter2))
+        I_blur = torch.real(im.ifft2d(im.fft2d(I_res)*filter2))
+        I_blur_bin = im.binsum(I_blur, bin)
 
-        psf_fit = I_blur_bin[...,0]*intensities*self.weight[0]
+        psf_fit = I_blur_bin*intensities*self.weight[0]
         
         forward_images = psf_fit + backgrounds*self.weight[1]
 
         return forward_images
+
+    def _intensity(self, pupil):
+        """Sum over dipole orientations (or one polarization) of |czt(pupil*h)|^2, normalized."""
+        h_all = self.tconst('dipole_field')
+        if self.polarization_type is None:
+            hs = h_all
+        elif self.polarization_type == 'Ex':
+            hs = h_all[:3]
+        elif self.polarization_type == 'Ey':
+            hs = h_all[3:]
+        else:
+            raise ValueError('polarization_type must be None, Ex or Ey')
+        normf = complex(self.normf)
+        I_res = 0.0
+        for h in hs:
+            psfA = im.cztfunc1(pupil*h,self.paramxy)
+            I_res = I_res + psfA*torch.conj(psfA)*normf
+        return I_res
 
     def estzoffset(self,Nz=None):
         if Nz is None:
@@ -287,46 +293,32 @@ class PSFZernikeBased_vector_smlm(PSFInterface):
                     I_init_optim = I_init
         return I_init_optim
 
+    @torch.no_grad()
     def genpsfmodel(self,sigma,Zcoeff,stagepos=None):
-
-        pupil_mag = tf.reduce_sum(self.Zk*Zcoeff[0],axis=0)
-        pupil_mag = tf.math.maximum(pupil_mag,0)
-        pupil_phase = tf.reduce_sum(self.Zk*Zcoeff[1],axis=0)
-        pupil = tf.complex(pupil_mag*tf.math.cos(pupil_phase),pupil_mag*tf.math.sin(pupil_phase))*self.aperture*self.apoid
+        Zk = self.tconst('Zk')
+        Zcoeff = im.totensor(np.asarray(Zcoeff, dtype=np.float32))
+        sigma = im.totensor(np.asarray(sigma, dtype=np.float32))
+        pupil_mag = torch.sum(Zk*Zcoeff[0],dim=0)
+        pupil_mag = torch.clamp(pupil_mag,min=0)
+        pupil_phase = torch.sum(Zk*Zcoeff[1],dim=0)
+        pupil = torch.complex(pupil_mag*torch.cos(pupil_phase),pupil_mag*torch.sin(pupil_phase))*self.tconst('aperture')*self.tconst('apoid')
 
         if stagepos is None:
             stagepos = self.stagepos
+        stagepos = im.totensor(np.complex64(stagepos))
         #zrange = -self.Zrange+self.Zrange[0]
-        zrange = self.Zrange
-        phiz = 1j*2*np.pi*(self.kz_med*zrange-self.kz*stagepos)  
-        phixy = 1j*2*np.pi*self.ky*0.0+1j*2*np.pi*self.kx*0.0
-        I_res = 0.0
-        if self.polarization_type is None:
-            for h in self.dipole_field:
-                PupilFunction = pupil*tf.exp(phiz+phixy)*h
-                psfA = im.cztfunc1(PupilFunction,self.paramxy)      
-                I_res += psfA*tf.math.conj(psfA)*self.normf
-        if self.polarization_type == 'Ex':
-            for h in self.dipole_field[:3]:
-                PupilFunction = pupil*tf.exp(phiz+phixy)*h
-                psfA = im.cztfunc1(PupilFunction,self.paramxy)      
-                I_res += psfA*tf.math.conj(psfA)*self.normf
-        if self.polarization_type == 'Ey':
-            for h in self.dipole_field[3:]:
-                PupilFunction = pupil*tf.exp(phiz+phixy)*h
-                psfA = im.cztfunc1(PupilFunction,self.paramxy)      
-                I_res += psfA*tf.math.conj(psfA)*self.normf
+        zrange = im.totensor(np.complex64(self.Zrange))
+        phiz = 1j*2*np.pi*(self.tconst('kz_med')*zrange-self.tconst('kz')*stagepos)  
+        I_res = self._intensity(pupil*torch.exp(phiz))
         
-        filter2 = tf.exp(-2*sigma[1]*sigma[1]*self.kspace_x-2*sigma[0]*sigma[0]*self.kspace_y)
-        filter2 = tf.complex(filter2/tf.reduce_max(filter2),0.0)
-        I_blur = im.ifft3d(im.fft3d(I_res)*filter2)
-        I_blur = tf.expand_dims(tf.math.real(I_blur),axis=-1)
+        filter2 = torch.exp(-2*sigma[1]*sigma[1]*self.tconst('kspace_x')-2*sigma[0]*sigma[0]*self.tconst('kspace_y'))
+        filter2 = im.complex_(filter2/torch.max(filter2))
+        I_blur = torch.real(im.ifft3d(im.fft3d(I_res)*filter2))
         bin = self.options.model.bin
-        kernel = np.ones((bin,bin,1,1),dtype=np.float32)
-        I_blur_bin = tf.nn.convolution(I_blur,kernel,strides=(1,bin,bin,1),padding='SAME',data_format='NHWC')
-        I_model = np.real(I_blur_bin[...,0])
+        I_blur_bin = im.binsum(I_blur, bin)
+        I_model = im.tonumpy(I_blur_bin)
         
-        return I_model, pupil
+        return I_model, im.tonumpy(pupil)
 
     def partitiondata(self,zf,LL):
         _, rois, centers, frames = self.data.get_image_data()
