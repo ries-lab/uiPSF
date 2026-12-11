@@ -117,6 +117,18 @@ Params:
   usecuda: true                  # for spline localization
   plotall: false
   ref_channel: 0                 # index of the reference channel, for multi-channel system
+  multi_emitter:                 # only for PSFtype insitu_zernike_multi (psftype insitu_multi)
+    seed_file: ""                # localizations.csv from dnn_smlm_init dev/run_real.py (frame, x_px, y_px, z_nm, photons)
+    seed_frame_offset: null      # movie frame of the first loaded image; null: insitu.frame_range[0]
+    min_probability: 0.0         # seeds with a lower detection probability are ignored
+    merge_distance: 1.5          # unit: pixel; seeds of the same frame closer than this are merged into one (0: off)
+    seed_z_scale: 1.0            # seed z (nm from the focal plane) is multiplied by this
+    zernike_file: ""             # zernike.json from run_real.py as initial pupil; "": option.insitu.zernike_index/coeff
+    zernike_osa_modes: []        # OSA modes taken from zernike_file, [] for all
+    region_size: 64              # unit: pixel, side of the square regions the frames are tiled into
+    patch_size: 39               # unit: pixel, odd; each emitter's PSF is computed on this window
+    max_emitters: 12             # regions with more emitters (counting those within patch_size//2 outside) are skipped
+    max_regions: 1000            # number of regions used for learning (z-balanced random selection)
   batch_size: 1600               # maximum number of beads or emitters to be optimized at one time
   iteration: 200                 # number of iterations for learning
   varname: ""                    # only for simulated data from matlab, the variable name for the data

@@ -3,6 +3,7 @@ from .data_representation.PreprocessedImageDataMultiChannel_file import Preproce
 from .data_representation.PreprocessedImageDataSingleChannel_file import PreprocessedImageDataSingleChannel
 from .data_representation.PreprocessedImageDataSingleChannel_smlm_file import PreprocessedImageDataSingleChannel_smlm
 from .data_representation.PreprocessedImageDataMultiChannel_smlm_file import PreprocessedImageDataMultiChannel_smlm
+from .data_representation.PreprocessedImageDataSingleChannel_smlm_multi_file import PreprocessedImageDataSingleChannel_smlm_multi
 
 
 from .fitters.FitterInterface_file import FitterInterface
@@ -10,6 +11,7 @@ from .fitters.Fitter_file import Fitter
 
 from .psfs.PSFInterface_file import PSFInterface
 from .psfs.PSFZernikeBased_vector_smlm_file import PSFZernikeBased_vector_smlm
+from .psfs.PSFZernikeBased_vector_smlm_multi_file import PSFZernikeBased_vector_smlm_multi
 
 # PSF classes not yet ported from TensorFlow to PyTorch. They are importable only when
 # TensorFlow is installed, and even then will not work with the torch-based fitter,

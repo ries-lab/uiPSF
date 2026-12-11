@@ -1,0 +1,10 @@
+Params:
+  PSFtype: insitu_zernike_multi    # in-situ learning from regions with several emitters, seeded by localizations
+  datatype: smlm
+  batch_size: 100                  # regions per batch
+  loss_weight:                   # weighting factor for each loss term
+    smooth: 0
+  rej_threshold:                 # mse: quantile of the region residual above which regions are dropped before relearning
+    bias_z: 0.99
+    mse: 0.9
+    photon: 1.5

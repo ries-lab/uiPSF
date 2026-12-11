@@ -521,7 +521,30 @@ def psfcompare(im1,im2,pz,step=4):
     return
 
 
+def showpsfvsdata_insitu_multi(f,p):
+    """Like showpsfvsdata_insitu for PSFtype insitu_zernike_multi: the data row averages,
+    per z bin, each emitter's isolated data (neighbours and background removed, divided by
+    its photons, averaged with photon weights; rois.emitter_psf_data, NaN outside the emitter's region)."""
+    ok = f.rois.emitter_valid.astype(bool)
+    crops = f.rois.emitter_psf_data[ok]
+    zf = f.res.pos[:,0][ok]
+    wt = np.maximum(f.res.intensity[ok],0).reshape(-1,1,1)
+    I_model = f.res.I_model
+    Nz = I_model.shape[0]
+    edge = np.real(f.res.zoffset)+range(0,Nz+1)
+    ind = np.digitize(zf,edge.flatten())
+    rois_avg = np.zeros(I_model.shape)
+    for ii in range(1,Nz+1):
+        mask = (ind==ii)
+        if sum(mask)>0:
+            c = crops[mask]; w1 = wt[mask]*np.isfinite(c)
+            rois_avg[ii-1] = np.nansum(c*w1,axis=0)/np.maximum(np.sum(w1,axis=0),1e-12)
+    psfcompare(rois_avg,I_model,p.pixel_size.z)
+    return
+
 def showpsfvsdata_insitu(f,p):
+    if 'emitter_psf_data' in f.rois:
+        return showpsfvsdata_insitu_multi(f,p)
     if p.channeltype == 'single':
         rois = f.rois.psf_data
         I_model = f.res.I_model

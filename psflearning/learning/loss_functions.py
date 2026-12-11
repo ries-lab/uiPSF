@@ -396,6 +396,32 @@ def mse_real_zernike_smlm(model,data,variables=None,mu=None,w=None):
     
     return loss
 
+def mse_real_zernike_smlm_multi(model,data,variables=None,mu=None,w=None):
+    """Loss for regions with several emitters (PSFZernikeBased_vector_smlm_multi).
+    Same terms as mse_real_zernike_smlm; positions are (regions, emitters, 3), the
+    background is a plane (offset, y slope, x slope) and its lowest corner is kept
+    non-negative. Unused emitter slots hold positive z and intensity, so the
+    penalties ignore them."""
+    LL = (model-data-data*torch.log(model)+data*torch.log(data))
+    LL = torch.mean(LL[torch.isfinite(LL)])
+
+    bg = variables[1]
+    intensity = variables[2]
+    zcoeff = variables[3]
+    stagepos = variables[5]
+    zpos = variables[0][...,0]
+    bgcorner = bg[:,0]-torch.abs(bg[:,1])-torch.abs(bg[:,2])
+    bgmin = torch.mean(torch.square(_min0(bgcorner)))
+    zmin = torch.mean(torch.square(_min0(zpos))) + torch.mean(torch.square(_min0(stagepos)))
+    mse_stage = torch.mean(torch.square(stagepos))
+    intensitymin = torch.mean(torch.square(_min0(intensity)))
+
+    g1 = torch.sum(torch.square(zcoeff[0][1:]))
+    g2 = torch.sum(torch.square(zcoeff[1]))
+
+    loss = LL*w[0]  + bgmin*w[5]*mu  + intensitymin*w[6]*mu + (g1+g2)*w[2] + zmin*w[4]*mu + mse_stage*w[7]
+    return loss
+
 def mse_real_pupil_smlm(model,data,variables=None,mu=None,w=None,psfnorm=1.0):
     mydiff = model-data
 

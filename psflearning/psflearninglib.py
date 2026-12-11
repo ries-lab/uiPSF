@@ -30,12 +30,15 @@ from .dataloader import dataloader
 #sys.path.append("..")
 from .learning import utilities as util
 from . import learning
+from .learning.data_representation.PreprocessedImageDataSingleChannel_smlm_multi_file import read_seed_csv, merge_seeds
 from .learning import ( PreprocessedImageDataSingleChannel,
                         PreprocessedImageDataMultiChannel,
                         PreprocessedImageDataSingleChannel_smlm,
                         PreprocessedImageDataMultiChannel_smlm,
+                        PreprocessedImageDataSingleChannel_smlm_multi,
                         Fitter,
                         PSFZernikeBased_vector_smlm,
+                        PSFZernikeBased_vector_smlm_multi,
                         L_BFGS_B,
                         localizationlib,
                         psf2cspline_np,
@@ -43,6 +46,7 @@ from .learning import ( PreprocessedImageDataSingleChannel,
                         mse_real_zernike,
                         mse_real_zernike_FD,
                         mse_real_zernike_smlm,
+                        mse_real_zernike_smlm_multi,
                         mse_real_pupil_smlm,
                         mse_real_zernike_FD_smlm,
                         mse_real_4pi,
@@ -79,6 +83,7 @@ PSF_DICT = dict(voxel=PSFVolumeBased,
                 zernike_FD=PSFZernikeBased_FD,
                 zernike_vector_FD=PSFZernikeBased_FD,
                 insitu_zernike = PSFZernikeBased_vector_smlm,
+                insitu_zernike_multi = PSFZernikeBased_vector_smlm_multi,
                 insitu_pupil = PSFPupilBased_vector_smlm,
                 insitu_FD = PSFZernikeBased_FD_smlm)
 
@@ -90,6 +95,7 @@ LOSSFUN_DICT = dict(voxel=mse_real,
                 zernike_FD=mse_real_zernike_FD,
                 zernike_vector_FD=mse_real_zernike_FD,
                 insitu_zernike = mse_real_zernike_smlm,
+                insitu_zernike_multi = mse_real_zernike_smlm_multi,
                 insitu_pupil = mse_real_pupil_smlm,
                 insitu_FD = mse_real_zernike_FD_smlm)
 
@@ -139,6 +145,8 @@ class psflearninglib:
                 psfmulticlass = PSFMultiChannel4pi
             lossfunmulti = mse_real_4pi_All
 
+        if PSFtype == 'insitu_zernike_multi' and channeltype != 'single':
+            raise NotImplementedError("insitu_zernike_multi supports channeltype 'single' only")
         if psfclass is None or (channeltype != 'single' and psfmulticlass is None):
             raise NotImplementedError(f"PSFtype '{PSFtype}' with channeltype '{channeltype}' is not ported to PyTorch yet; "
                                       "only insitu_zernike with channeltype 'single' is available on this branch.")
@@ -243,6 +251,9 @@ class psflearninglib:
         maxNobead = param.roi.max_bead_number
 
 
+        if PSFtype == 'insitu_zernike_multi':
+            return self.prep_data_multi(images)
+
         zstart = param.FOV.z_start
         zend = images.shape[-3]+param.FOV.z_end
         zstep = param.FOV.z_step
@@ -302,6 +313,101 @@ class psflearninglib:
                         max_bead_number=maxNobead)
         
         return dataobj
+
+    def prep_data_multi(self, images):
+        """Regions with several emitters, seeded by param.multi_emitter.seed_file."""
+        param = self.param
+        me = param.multi_emitter
+        if not me.seed_file:
+            raise ValueError("PSFtype insitu_zernike_multi needs multi_emitter.seed_file")
+        offset = me.seed_frame_offset
+        if offset is None:
+            offset = param.insitu.frame_range[0] if param.format in ('.tif', '.tiff') else 0
+        seeds = read_seed_csv(me.seed_file, frame_offset=offset, min_probability=me.min_probability)
+        print(f"{len(seeds['frame'])} seeds from {me.seed_file} (frame offset {offset})")
+        merge = me.get('merge_distance', 0)
+        seeds, n_merged = merge_seeds(seeds, merge)
+        if n_merged:
+            print(f"merged seeds closer than {merge} px in the same frame: {n_merged} removed, {len(seeds['frame'])} left")
+        dataobj = PreprocessedImageDataSingleChannel_smlm_multi(images)
+        dataobj.process(seeds,
+                        region_size=me.region_size,
+                        max_emitters=me.max_emitters,
+                        patch_size=me.patch_size,
+                        max_regions=me.max_regions,
+                        zbins=param.option.insitu.partition_size[0],
+                        model_size=param.roi.roi_size[-1],
+                        pixelsize_x=param.pixel_size.x,
+                        pixelsize_y=param.pixel_size.y,
+                        pixelsize_z=param.pixel_size.z)
+        return dataobj
+
+    def read_zernike_json(self, path, modes=None):
+        """Initial Zernike coefficients (2, Nzk) [magnitude; phase], Noll order, from a
+        zernike.json of dnn_smlm_init dev/run_real.py (OSA order, rad)."""
+        d = json.loads(open(path).read())
+        n_max = self.param.option.model.n_max
+        zc = np.zeros((2, (n_max+1)*(n_max+2)//2), np.float32)
+        zc[0, 0] = 1
+        for j, v in zip(d['modes_osa'], d['global_rad']):
+            if modes and j not in modes:
+                continue
+            n = int(np.ceil((-3+np.sqrt(9+8*j))/2))
+            m = 2*j-n*(n+2)
+            k = int(util.nl2noll(n, m))-1
+            if k < zc.shape[1]:
+                zc[1, k] = v
+        return zc
+
+    def learn_psf_multi(self, dataobj, time=None):
+        """Learn from regions with several emitters: fit, drop the regions with the
+        largest residuals (rej_threshold.mse quantile), fit again from there."""
+        param = self.param
+        me = param.multi_emitter
+        w = list(param.loss_weight.values())
+        psfobj = PSFZernikeBased_vector_smlm_multi(options=param.option)
+        psfobj.psftype = 'vector'
+        psfobj.seed_z_scale = me.seed_z_scale
+        if me.zernike_file:
+            psfobj.seed_zernike = self.read_zernike_json(me.zernike_file, list(me.zernike_osa_modes))
+        pupilfile = param.option.model.init_pupil_file
+        if pupilfile:
+            with h5.File(pupilfile, 'r') as f:
+                psfobj.initzcoeff = np.array(f['res']['zernike_coeff']).astype(np.float32)
+
+        optimizer = L_BFGS_B(maxiter=param.iteration)
+        optimizer.batch_size = param.batch_size
+        fitter = Fitter(dataobj, psfobj, optimizer, mse_real_zernike_smlm_multi, loss_weight=w)
+        res, toc = fitter.learn_psf(start_time=time)
+
+        mse = psfobj.region_mse(fitter.forward_images, fitter.rois)
+        keep = mse < np.quantile(mse, param.rej_threshold.mse)
+        print(f"dropping {np.sum(~keep)} of {keep.size} regions with the largest residuals, relearning")
+        var = psfobj.drop_regions(keep, res[-1])
+        res, toc = fitter.learn_psf(var, start_time=toc)
+        self.learning_result = res
+        self.loc_result = None
+        return psfobj, fitter, toc
+
+    def save_result_multi(self, psfobj, dataobj, fitter, toc=0):
+        param = self.param
+        res = self.learning_result
+        res_dict = psfobj.res2dict(res)
+        coeff = self.gencspline(res_dict, psfobj)
+        pos = res_dict['pos']
+        locres_dict = dict(coeff=coeff, coeff_reverse=[],
+                           loc=dict(z=pos[:, 0], y=pos[:, 1], x=pos[:, 2]),
+                           photons=res_dict['intensity'], frames=res_dict['frames'], region=res_dict['region'])
+        crops, valid = psfobj.emitter_crops(res[-1], fitter.rois)
+        rois_dict = dict(cor=dataobj.centers, fileID=dataobj.frames, psf_data=fitter.rois,
+                         psf_fit=fitter.forward_images, image_size=dataobj.images.shape,
+                         emitter_psf_data=crops, emitter_valid=valid)
+        resfile = param.savename+'_'+param.PSFtype+'_'+param.channeltype+'.h5'
+        os.makedirs(os.path.dirname(os.path.abspath(resfile)), exist_ok=True)
+        self.writeh5file(resfile, res_dict, locres_dict, rois_dict)
+        self.result_file = resfile
+        print(f"saved {resfile}, total time {toc:.1f} s")
+        return resfile
 
     def initializepsf(self):
         param = self.param
@@ -444,6 +550,9 @@ class psflearninglib:
         return loc_FD
 
     def iterlearn_psf(self,dataobj,time=None):
+        if self.param.PSFtype == 'insitu_zernike_multi':
+            psfobj, fitter, toc = self.learn_psf_multi(dataobj, time=time)
+            return self.save_result_multi(psfobj, dataobj, fitter, toc)
         min_photon = self.param.option.insitu.min_photon
         iterN = self.param.option.insitu.repeat
         pz = self.param.pixel_size.z
