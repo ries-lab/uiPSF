@@ -33,6 +33,10 @@ class PSFZernikeBased_vector_smlm_multi(PSFZernikeBased_vector_smlm):
         self.seed_zernike = None      # optional (2, Nzk) [magnitude; phase] initial Zernike, Noll order
         self.seed_z_scale = 1.0       # seed z (nm) is multiplied by this
         self.render_chunk = 4096      # emitters per chunk when rendering without gradients
+        self.margin_photons = 'seed'  # initial photons of emitters > 2 px outside the region: 'seed' or 'linear'
+        self.max_shift = None         # y, x of each emitter stay within this (pixels) of its start; None: free
+        self.bound_added = True       # also bound emitters added by update_emitters (else only the seeds)
+        self.search_margin = 0        # update_emitters looks for residual peaks this far outside the region too
 
     # ------------------------------------------------------------------ setup
     def calpupilfield(self, fieldtype='vector', Nz=None, datatype='bead'):
@@ -96,6 +100,11 @@ class PSFZernikeBased_vector_smlm_multi(PSFZernikeBased_vector_smlm):
         pos[..., 0] = zfocus + self.seed_z_scale*data.seeds[..., 0]/(pz*1000)
         pos[..., 1:] = data.seeds[..., 1:]
         pos[~self.active] = (zfocus, R/2, R/2)
+        self.anchor = pos[..., 1:].copy()               # start y, x of each emitter (bounds of max_shift)
+        self.anchor[~self.active] = np.nan
+        # where each emitter comes from: 0 seed, r added in update round r, -1 unused slot
+        self.source = np.where(self.active, 0, -1).astype(np.int8)
+        self.n_updates = 0
 
         sigma = np.ones((2,), np.float32)*options.model.blur_sigma*np.pi
         self.init_sigma = sigma
@@ -109,7 +118,12 @@ class PSFZernikeBased_vector_smlm_multi(PSFZernikeBased_vector_smlm):
         self.weight = np.ones(7, np.float32)
         self.init_stagepos = np.ones((1,), np.float32)*self.stagepos
         I0, bg0 = self._linear_init(pos, init_Zcoeff, sigma, rois)
+        if self.margin_photons == 'seed' and hasattr(data, 'seed_photons'):
+            # little of their light is in the region: least squares leaves them at the floor
+            far = self.active & (self.outside_distance(pos) > 2) & (data.seed_photons > 0)
+            I0[far] = data.seed_photons[far]
         I0[~self.active] = np.median(I0[self.active])
+        self.zfocus = zfocus
 
         wI = np.lib.scimath.sqrt(np.median(I0[self.active]))
         bgmean = max(float(np.median(bg0[:, 0])), 0.1)
@@ -225,9 +239,10 @@ class PSFZernikeBased_vector_smlm_multi(PSFZernikeBased_vector_smlm):
             return render(slice(None))
         return torch.cat([render(slice(s, s+self.render_chunk)) for s in range(0, E, self.render_chunk)])
 
-    def _place(self, patches, target, yx, ncanvas):
+    def _place(self, patches, target, yx, ncanvas, pad=0):
         """Add patches (E, P, P) into ncanvas region images at the pixel nearest to yx
-        (E, 2, region pixels); target (E,) selects the canvas. Returns (ncanvas, R, R)."""
+        (E, 2, region pixels); target (E,) selects the canvas. Returns (ncanvas, R, R), or
+        the region plus pad pixels on every side (pad <= canvas margin)."""
         P = patches.shape[-1]
         R = self.region_size
         m = self.canvas_margin
@@ -242,7 +257,7 @@ class PSFZernikeBased_vector_smlm_multi(PSFZernikeBased_vector_smlm):
         flat = target.reshape(-1, 1, 1)*(C*C)+rows*C+cols
         canvas = torch.zeros(ncanvas*C*C, dtype=patches.dtype, device=patches.device)
         canvas = canvas.index_add(0, flat.reshape(-1), patches.reshape(-1))
-        return canvas.reshape(ncanvas, C, C)[:, m:m+R, m:m+R]
+        return canvas.reshape(ncanvas, C, C)[:, m-pad:m+R+pad, m-pad:m+R+pad]
 
     def calc_forward_images(self, variables):
         pos, bg, intensities, Zcoeff, sigma, stagepos, stagetilt = variables
@@ -281,6 +296,7 @@ class PSFZernikeBased_vector_smlm_multi(PSFZernikeBased_vector_smlm):
         global_positions = np.stack([p[:, 0], gy, gx], axis=1)
         self.emitter_region = b
         self.emitter_slot = k
+        self.emitter_source = self.source[b, k]
         return [global_positions.astype(np.float32),
                 backgrounds.reshape(-1, 3)*self.weight[1],
                 intensities[b, k].reshape(-1)*self.weight[0],
@@ -310,6 +326,7 @@ class PSFZernikeBased_vector_smlm_multi(PSFZernikeBased_vector_smlm):
                     zoffset=self.Zoffset,
                     frames=self.data.frames[b],
                     region=b,
+                    source=self.emitter_source,
                     cor=self.data.centers,
                     region_frames=self.data.frames)
 
@@ -351,6 +368,226 @@ class PSFZernikeBased_vector_smlm_multi(PSFZernikeBased_vector_smlm):
             valid.append(im.tonumpy(ok))
         return np.concatenate(crops).astype(np.float32), np.concatenate(valid)
 
+    # ------------------------------------------------------------------ emitter updates
+    def outside_distance(self, pos):
+        """Distance (pixels) of positions (..., 3: z, y, x in region pixels) outside the
+        region, 0 inside."""
+        R = self.region_size
+        y, x = pos[..., 1], pos[..., 2]
+        return np.maximum.reduce([np.zeros_like(y), -0.5-y, y-(R-0.5), -0.5-x, x-(R-0.5)])
+
+    def var_bounds(self, variables):
+        """Optimizer bounds: y, x of every emitter within max_shift of its start (anchor)."""
+        out = [None]*len(variables)
+        if not self.max_shift:
+            return out
+        w = self.weight[2]
+        shape = np.shape(variables[0])
+        lo, hi = np.full(shape, -np.inf), np.full(shape, np.inf)
+        a = self.anchor
+        ok = np.isfinite(a)
+        lo[..., 1:][ok] = ((a-self.max_shift)/w)[ok]
+        hi[..., 1:][ok] = ((a+self.max_shift)/w)[ok]
+        out[0] = (lo, hi)
+        return out
+
+    @torch.no_grad()
+    def _residual_ext(self, var, act, pos, I, e, chunk=100):
+        """Data and model of every region plus e pixels on each side (data cut from the
+        full frame, NaN outside the image; model of the given emitters and the background
+        plane extended beyond the region). Returns (data, model), each (N, R+2e, R+2e)."""
+        N, K = act.shape
+        R = self.region_size
+        S = R+2*e
+        imgs = self.data.images
+        T, H, W = imgs.shape
+        data = np.full((N, S, S), np.nan, np.float32)
+        for n in range(N):
+            oy, ox = (int(v) for v in self.origins[n])
+            y0, x0 = max(oy-e, 0), max(ox-e, 0)
+            y1, x1 = min(oy+R+e, H), min(ox+R+e, W)
+            data[n, y0-(oy-e):y1-(oy-e), x0-(ox-e):x1-(ox-e)] = imgs[self.data.frames[n], y0:y1, x0:x1]
+        data -= self.data.offset
+        g = (np.arange(-e, R+e, dtype=np.float32)-(R-1)/2)/((R-1)/2)
+        gy, gx = (im.totensor(a) for a in np.meshgrid(g, g, indexing='ij'))
+        pupil = self._pupil(im.totensor(var[3]))
+        sig, stp = im.totensor(var[4]), im.totensor(var[5])
+        bg = im.totensor(var[1].reshape(N, 3))*self.weight[1]
+        model = np.zeros((N, S, S), np.float32)
+        for s in range(0, N, chunk):
+            t = min(s+chunk, N)
+            b, k = (torch.as_tensor(a, device=im.DEVICE) for a in np.nonzero(act[s:t]))
+            p = im.totensor(pos[s:t])[b, k]
+            patches = self._patches(pupil, p, sig, stp, b, s)*im.totensor(I[s:t])[b, k].reshape(-1, 1, 1)
+            img = self._place(patches, b, p[:, 1:], t-s, pad=e)
+            plane = bg[s:t, 0].reshape(-1, 1, 1)+bg[s:t, 1].reshape(-1, 1, 1)*gy+bg[s:t, 2].reshape(-1, 1, 1)*gx
+            model[s:t] = im.tonumpy(img+plane)
+        return data, model
+
+    def _merge(self, act, pos, I, distance, dz_nm=None):
+        """Merge active emitters of a region closer than `distance` px in y, x (and less than
+        dz_nm apart in z, if given): the brighter one keeps its position and the summed
+        photons, the other slot is switched off. Changes act and I in place; returns the
+        number of emitters removed."""
+        pz = self.data.pixelsize_z*1000
+        n_merged = 0
+        for n in range(act.shape[0]):
+            ks = np.nonzero(act[n])[0]
+            if len(ks) < 2:
+                continue
+            p = pos[n, ks]
+            close = np.hypot(p[:, None, 1]-p[None, :, 1], p[:, None, 2]-p[None, :, 2]) < distance
+            if dz_nm is not None:
+                close &= np.abs(p[:, None, 0]-p[None, :, 0])*pz < dz_nm
+            for i, j in zip(*np.nonzero(np.triu(close, 1))):
+                a, b = ks[i], ks[j]
+                if not (act[n, a] and act[n, b]):
+                    continue
+                keep, drop = (a, b) if I[n, a] >= I[n, b] else (b, a)
+                I[n, keep] += I[n, drop]
+                act[n, drop] = False
+                n_merged += 1
+        return n_merged
+
+    def merge_emitters(self, raw_variables, distance=0.8, dz_nm=None):
+        """_merge on the raw (scaled) variables of a fit; returns (new raw variables, number merged)."""
+        var = [np.array(v, np.float32).copy() for v in raw_variables]
+        w = self.weight
+        N, K = self.active.shape
+        pos = var[0]*w[2]
+        I = var[2].reshape(N, K)*w[0]
+        act = self.active.copy()
+        n = self._merge(act, pos, I, distance, dz_nm)
+        R = self.region_size
+        pos[~act] = (self.zfocus, R/2, R/2)
+        I[~act] = np.median(I[act])
+        self.active = act
+        self.data.active = act
+        self.anchor = self.anchor.copy()
+        self.anchor[~act] = np.nan
+        self.source = np.where(act, self.source, -1).astype(np.int8)
+        var[0] = (pos/w[2]).astype(np.float32)
+        var[2] = (I/w[0]).reshape(N, K, 1, 1).astype(np.float32)
+        return var, n
+
+    @torch.no_grad()
+    def update_emitters(self, raw_variables, rois, model, snr=5.0, min_distance=1.0,
+                        prune_fraction=0.15, merge_distance=0.8, merge_dz=None, smooth=1.5, z_step_nm=50.0):
+        """Change the set of emitters after a fit; returns the new raw variables and counts.
+
+        1. remove emitters within 2 px of their region fitted with photons below
+           prune_fraction x the median of those emitters;
+        2. merge emitters of a region fitted closer than merge_distance (and, if merge_dz is
+           given, closer than merge_dz nm in z); the brighter one keeps the summed photons;
+        3. add an emitter at every peak of the residual (data - model, Gaussian-smoothed
+           with `smooth` px and divided by its Poisson noise) above `snr` that is at least
+           min_distance from the emitters of the region, while free slots last. Its z and
+           photons are those of the current PSF (z every z_step_nm over the fitted z range)
+           that best fit the residual around it (least squares).
+        """
+        from scipy import ndimage
+        var = [np.array(v, np.float32).copy() for v in raw_variables]
+        w = self.weight
+        pos = var[0]*w[2]
+        N, K = self.active.shape
+        I = var[2].reshape(N, K)*w[0]
+        act = self.active.copy()
+        R = self.region_size
+        zr = pos[act, 0]
+        zlo, zhi = np.quantile(zr, 0.005), np.quantile(zr, 0.995)
+
+        near = self.outside_distance(pos) <= 2
+        ref = np.median(I[act & near])
+        faint = act & near & (I < prune_fraction*ref)
+        act &= ~faint
+
+        n_merged = self._merge(act, pos, I, merge_distance, merge_dz)
+
+        # residual peaks, in the region plus search_margin pixels around it
+        e = int(self.search_margin or 0)
+        if e > 0:
+            dat, model = self._residual_ext(var, act, pos, I, e)
+            r = dat-model
+        else:
+            r = np.asarray(rois, np.float32)-np.asarray(model, np.float32)
+        valid = np.isfinite(r)
+        valid[:, :2] = valid[:, -2:] = False
+        valid[:, :, :2] = valid[:, :, -2:] = False
+        valid = ndimage.binary_erosion(valid, np.ones((1, 5, 5), bool))  # 2 px from image edges too
+        r0 = np.where(np.isfinite(r), r, 0).astype(np.float32)
+        rs = ndimage.gaussian_filter(r0, (0, smooth, smooth), mode='constant')
+        vs = ndimage.gaussian_filter(np.maximum(np.nan_to_num(model, nan=1.0), 1e-3),
+                                     (0, smooth/np.sqrt(2), smooth/np.sqrt(2)), mode='nearest')/(4*np.pi*smooth**2)
+        s = np.where(valid, rs/np.sqrt(vs), -np.inf)
+        peak = (s == ndimage.maximum_filter(s, size=(1, 5, 5))) & (s > snr)
+        nb, py, px = np.nonzero(peak)
+        # sub-pixel: centroid of the positive smoothed residual over 3 x 3
+        o = np.arange(-1, 2)
+        win = np.maximum(s[nb[:, None, None], py[:, None, None]+o[None, :, None], px[:, None, None]+o[None, None, :]], 0)
+        tot = np.maximum(win.sum(axis=(1, 2)), 1e-9)
+        yy = py+np.einsum('eij,i->e', win, o)/tot-e
+        xx = px+np.einsum('eij,j->e', win, o)/tot-e
+
+        new, n_full, n_close = [], 0, 0
+        for i in np.argsort(-s[nb, py, px]):
+            n = nb[i]
+            ks = np.nonzero(act[n])[0]
+            if ks.size and np.hypot(pos[n, ks, 1]-yy[i], pos[n, ks, 2]-xx[i]).min() < min_distance:
+                n_close += 1
+                continue
+            free = np.nonzero(~act[n])[0]
+            if free.size == 0:
+                n_full += 1
+                continue
+            k = free[0]
+            act[n, k] = True
+            pos[n, k, 1:] = (yy[i], xx[i])
+            self.anchor[n, k] = (yy[i], xx[i]) if self.bound_added else (np.nan, np.nan)
+            self.source[n, k] = self.n_updates+1
+            new.append((n, k))
+
+        if new:
+            nn, kk = np.array(new).T
+            pz = self.data.pixelsize_z*1000
+            zg = np.arange(zlo, zhi+1e-6, z_step_nm/pz).astype(np.float32)
+            P = self.data.patch_size
+            h = P//2
+            pg = np.zeros((len(zg), 3), np.float32)
+            pg[:, 0] = zg
+            zeros = torch.zeros(len(zg), dtype=torch.long, device=im.DEVICE)
+            psf = im.tonumpy(self._patches(self._pupil(im.totensor(var[3])), im.totensor(pg),
+                                           im.totensor(var[4]), im.totensor(var[5]), zeros, 0))
+            rp = np.pad(r, ((0, 0), (h, h), (h, h)), constant_values=np.nan)
+            ay = np.round(pos[nn, kk, 1]).astype(int)+e
+            ax = np.round(pos[nn, kk, 2]).astype(int)+e
+            q = np.arange(P)
+            crops = rp[nn[:, None, None], ay[:, None, None]+q[None, :, None], ax[:, None, None]+q[None, None, :]]
+            m = np.isfinite(crops)
+            c = np.where(m, crops, 0)
+            num = np.einsum('epq,zpq->ez', c, psf)
+            den = np.einsum('epq,zpq->ez', m.astype(np.float32), psf**2)
+            amp = num/den
+            gain = np.where(amp > 0, num**2/den, -np.inf)
+            zi = np.argmax(gain, axis=1)
+            pos[nn, kk, 0] = zg[zi]
+            I[nn, kk] = np.maximum(amp[np.arange(len(nn)), zi], prune_fraction*ref)
+
+        pos[~act] = (self.zfocus, R/2, R/2)
+        I[~act] = ref
+        self.anchor = self.anchor.copy()
+        self.anchor[~act] = np.nan
+        self.source = np.where(act, self.source, -1).astype(np.int8)
+        self.n_updates += 1
+        self.active = act
+        self.data.active = act
+        var[0] = (pos/w[2]).astype(np.float32)
+        var[2] = (I/w[0]).reshape(N, K, 1, 1).astype(np.float32)
+        # region and slot of the emitters removed and added in this update (for diagnostics)
+        self.last_update = dict(removed=np.argwhere(faint), added=np.array(new, np.int64).reshape(-1, 2))
+        counts = dict(removed=int(faint.sum()), merged=n_merged, added=len(new),
+                      peaks_near_emitter=n_close, peaks_no_slot=n_full, emitters=int(act.sum()))
+        return var, counts
+
     # ------------------------------------------------------------------ outliers
     def region_mse(self, forward_images, rois):
         """Normalized squared residual per region, as in Fitter.relearn_smlm."""
@@ -362,6 +599,8 @@ class PSFZernikeBased_vector_smlm_multi(PSFZernikeBased_vector_smlm):
         self.active = np.asarray(self.data.active, bool)
         self.origins = np.asarray(self.data.centers, np.float32)
         self.zweight = self.zweight[mask]
+        self.anchor = self.anchor[mask]
+        self.source = self.source[mask]
         var = list(raw_variables)
         var[0], var[1], var[2] = var[0][mask], var[1][mask], var[2][mask]
         return var

@@ -335,6 +335,7 @@ class psflearninglib:
                         max_emitters=me.max_emitters,
                         patch_size=me.patch_size,
                         max_regions=me.max_regions,
+                        margin=me.get('margin', None),
                         zbins=param.option.insitu.partition_size[0],
                         model_size=param.roi.roi_size[-1],
                         pixelsize_x=param.pixel_size.x,
@@ -360,8 +361,10 @@ class psflearninglib:
         return zc
 
     def learn_psf_multi(self, dataobj, time=None):
-        """Learn from regions with several emitters: fit, drop the regions with the
-        largest residuals (rej_threshold.mse quantile), fit again from there."""
+        """Learn from regions with several emitters: fit; add_rounds times update the
+        emitters (remove faint ones, merge duplicates, add emitters at residual peaks)
+        and fit again; drop the regions with the largest residuals (rej_threshold.mse
+        quantile) and fit again from there."""
         param = self.param
         me = param.multi_emitter
         w = list(param.loss_weight.values())
@@ -377,13 +380,32 @@ class psflearninglib:
 
         optimizer = L_BFGS_B(maxiter=param.iteration)
         optimizer.batch_size = param.batch_size
+        optimizer.bounds_fn = psfobj.var_bounds
         fitter = Fitter(dataobj, psfobj, optimizer, mse_real_zernike_smlm_multi, loss_weight=w)
+        psfobj.margin_photons = me.get('margin_photons', 'seed')
+        psfobj.max_shift = me.get('max_shift', None)
+        psfobj.bound_added = bool(me.get('max_shift_added', True))
+        psfobj.search_margin = me.get('add_search_margin', 0)
         res, toc = fitter.learn_psf(start_time=time)
+
+        for r in range(me.get('add_rounds', 0)):
+            var, counts = psfobj.update_emitters(res[-1], fitter.rois, fitter.forward_images,
+                                                 snr=me.get('add_snr', 5.0),
+                                                 min_distance=me.get('add_min_distance', 1.0),
+                                                 prune_fraction=me.get('prune_fraction', 0.15),
+                                                 merge_distance=me.get('prune_merge_distance', 0.8),
+                                                 merge_dz=me.get('prune_merge_dz', None))
+            print(f"emitter update {r+1}: " + ', '.join(f'{k} {v}' for k, v in counts.items()) + ', relearning')
+            res, toc = fitter.learn_psf(var, start_time=toc)
 
         mse = psfobj.region_mse(fitter.forward_images, fitter.rois)
         keep = mse < np.quantile(mse, param.rej_threshold.mse)
+        var = res[-1]
+        if me.get('final_merge', False):
+            var, n = psfobj.merge_emitters(var, me.get('prune_merge_distance', 0.8), me.get('prune_merge_dz', None))
+            print(f"final merge: {n} emitters merged into a neighbour")
         print(f"dropping {np.sum(~keep)} of {keep.size} regions with the largest residuals, relearning")
-        var = psfobj.drop_regions(keep, res[-1])
+        var = psfobj.drop_regions(keep, var)
         res, toc = fitter.learn_psf(var, start_time=toc)
         self.learning_result = res
         self.loc_result = None
@@ -397,7 +419,8 @@ class psflearninglib:
         pos = res_dict['pos']
         locres_dict = dict(coeff=coeff, coeff_reverse=[],
                            loc=dict(z=pos[:, 0], y=pos[:, 1], x=pos[:, 2]),
-                           photons=res_dict['intensity'], frames=res_dict['frames'], region=res_dict['region'])
+                           photons=res_dict['intensity'], frames=res_dict['frames'], region=res_dict['region'],
+                           source=res_dict['source'])
         crops, valid = psfobj.emitter_crops(res[-1], fitter.rois)
         rois_dict = dict(cor=dataobj.centers, fileID=dataobj.frames, psf_data=fitter.rois,
                          psf_fit=fitter.forward_images, image_size=dataobj.images.shape,

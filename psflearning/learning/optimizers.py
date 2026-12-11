@@ -238,8 +238,18 @@ class L_BFGS_B(OptimizerABC):
         self.options['maxiter'] = self.maxiter
         start_time = pbar.postfix[-1]['time']
         self.mu = 1
-        #bd = tuple(map(tuple,np.ones((init_var.shape[0],2))*[[-1e5,1e5]]))
-        result = optimize.minimize(fun=self.objective_wrapper_for_optimizer, x0=init_var, args=(varinfo,pbar,start_time), jac=True, method='L-BFGS-B', options=self.options)
+        # optional box bounds: bounds_fn(variables) gives, per variable, None or (lower, upper)
+        # arrays of the variable's shape (+-inf where unbounded)
+        bounds = None
+        bounds_fn = getattr(self, 'bounds_fn', None)
+        if bounds_fn is not None:
+            per_var = bounds_fn(variables)
+            if any(b is not None for b in per_var):
+                lo = [np.full(np.size(v), -np.inf) if b is None else np.asarray(b[0], np.float64).ravel() for v, b in zip(variables, per_var)]
+                hi = [np.full(np.size(v), np.inf) if b is None else np.asarray(b[1], np.float64).ravel() for v, b in zip(variables, per_var)]
+                bounds = optimize.Bounds(np.concatenate(lo), np.concatenate(hi))
+                init_var = np.clip(init_var, bounds.lb, bounds.ub)
+        result = optimize.minimize(fun=self.objective_wrapper_for_optimizer, x0=init_var, args=(varinfo,pbar,start_time), jac=True, method='L-BFGS-B', bounds=bounds, options=self.options)
         
         #self.write_output(self.maxiter, result.fun, True)
         

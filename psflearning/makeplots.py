@@ -61,7 +61,67 @@ def showlearnedparam(f,p):
 
     return
 
+def showlearnedparam_insitu_multi(f,p):
+    """Like showlearnedparam_insitu for PSFtype insitu_zernike_multi. Emitters are ordered by
+    z bin (option.insitu.partition_size[0] bins over the fitted z range, as the single-emitter
+    data are grouped by partitiondata); within a bin they keep their order. x, y are relative
+    to the region's top-left pixel (emitters in the margin outside the region in orange);
+    background is the region's plane at the emitter. The last two panels show the plane
+    slopes per region."""
+    reg = f.res.region
+    cor = f.res.cor
+    pos = f.res.pos
+    photon = f.res.intensity
+    bg = f.res.bg
+    R = f.rois.psf_data.shape[-1]
+    x = pos[:,2]-cor[reg,1]
+    y = pos[:,1]-cor[reg,0]
+    inside = (x>=-0.5) & (x<R-0.5) & (y>=-0.5) & (y<R-0.5)
+    uy = -1+2*y/(R-1)
+    ux = -1+2*x/(R-1)
+    bg_em = bg[reg,0]+bg[reg,1]*uy+bg[reg,2]*ux
+    nbin = p.option.insitu.partition_size[0]
+    edge = np.linspace(pos[:,0].min(), pos[:,0].max()+1e-6, nbin+1)
+    zbin = np.digitize(pos[:,0], edge)
+    order = np.argsort(zbin, kind='stable')
+    x, y, z, photon, bg_em, inside = x[order], y[order], pos[order,0], photon[order], bg_em[order], inside[order]
+    n = np.arange(len(order))
+
+    fig = plt.figure(figsize=[16,8])
+    spec = gridspec.GridSpec(ncols=4, nrows=2,
+                         width_ratios=[3, 3,3,3], wspace=0.4,
+                         hspace=0.3, height_ratios=[4, 4])
+    def emitters(ax, v, label):
+        ax.plot(n[inside],v[inside],'.',ms=3,label='in region')
+        ax.plot(n[~inside],v[~inside],'.',ms=3,color='tab:orange',label='in margin')
+        ax.set_xlabel('emitter number (grouped by z bin)')
+        ax.set_ylabel(label)
+    ax = fig.add_subplot(spec[0])
+    emitters(ax, x, 'x in region (pixel)')
+    ax.legend(fontsize=8, markerscale=3)
+    ax = fig.add_subplot(spec[1])
+    emitters(ax, y, 'y in region (pixel)')
+    ax = fig.add_subplot(spec[2])
+    emitters(ax, z, 'z (pixel)')
+    ax = fig.add_subplot(spec[3])
+    ax.hist([np.log10(np.maximum(photon[inside],1)), np.log10(np.maximum(photon[~inside],1))], 40,
+            stacked=True, color=['tab:blue','tab:orange'])
+    ax.set_xlabel('log10 photon')
+    ax.set_ylabel('emitters')
+    ax = fig.add_subplot(spec[4])
+    emitters(ax, photon, 'photon')
+    ax = fig.add_subplot(spec[5])
+    emitters(ax, bg_em, 'background at emitter')
+    for k, label in [(1, 'background y slope'), (2, 'background x slope')]:
+        ax = fig.add_subplot(spec[5+k])
+        ax.plot(bg[:,k],'.',ms=3)
+        ax.set_xlabel('region number')
+        ax.set_ylabel(label+' (photon)')
+    return
+
 def showlearnedparam_insitu(f,p):
+    if 'region' in f.res:
+        return showlearnedparam_insitu_multi(f,p)
     if p.channeltype == 'single':
         cor = f.rois.cor
         pos = f.res.pos

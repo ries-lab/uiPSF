@@ -129,6 +129,18 @@ Params:
     patch_size: 39               # unit: pixel, odd; each emitter's PSF is computed on this window
     max_emitters: 12             # regions with more emitters (counting those within patch_size//2 outside) are skipped
     max_regions: 1000            # number of regions used for learning (z-balanced random selection)
+    margin: null                 # unit: pixel; seeds this far outside a region are fitted with it; null: patch_size//2
+    margin_photons: seed         # initial photons of emitters > 2 px outside their region: seed (from seed_file) or linear (least squares)
+    add_rounds: 0                # rounds of: remove faint/duplicate emitters, add emitters at residual peaks, refit
+    add_snr: 5.0                 # residual peaks (Gaussian-smoothed, in units of its Poisson noise) above this become emitters
+    add_min_distance: 1.0        # unit: pixel; no new emitter closer than this to an existing one
+    prune_fraction: 0.15         # emitters in a region fitted with photons < this x median photons are removed
+    prune_merge_distance: 0.8    # unit: pixel; emitters fitted closer than this are merged into one
+    prune_merge_dz: 200          # unit: nm; ... and only if closer than this in z (null: any z)
+    final_merge: true            # merge close emitters (prune_merge_distance, prune_merge_dz) once more before the final fit
+    add_search_margin: 0         # unit: pixel; residual peaks are also searched this far outside the region (data cut from the frame); 0: region only
+    max_shift: null              # unit: pixel; y, x of each emitter stay within this of its start (seed or residual peak); null: free
+    max_shift_added: true        # max_shift also applies to emitters added from the residual (false: only to seeds)
   batch_size: 1600               # maximum number of beads or emitters to be optimized at one time
   iteration: 200                 # number of iterations for learning
   varname: ""                    # only for simulated data from matlab, the variable name for the data
